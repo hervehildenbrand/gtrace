@@ -18,7 +18,7 @@ import (
 const (
 	// MTUMaxProbesPerTTL caps the probes spent discovering one hop's MTU
 	// (sized to fit a full black-hole search plus its confirmation probe).
-	MTUMaxProbesPerTTL = 12
+	MTUMaxProbesPerTTL = 18
 
 	// MTUConvergence is the binary-search window below which we stop.
 	MTUConvergence = 8

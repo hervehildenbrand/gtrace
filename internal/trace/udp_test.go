@@ -153,3 +153,15 @@ func TestUDPTracer_IsOurProbe_IPv6(t *testing.T) {
 		t.Error("expected different port to not match")
 	}
 }
+
+func TestRaiseSocketBuffers(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer pc.Close()
+
+	if err := raiseSocketBuffers(pc, 65536); err != nil {
+		t.Errorf("raiseSocketBuffers(udp4, 65536) = %v, want nil", err)
+	}
+}

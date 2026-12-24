@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"syscall"
 	"testing"
@@ -353,7 +354,7 @@ func TestMTUProbeState_UnconfirmedSearchBail_DoesNotPoisonPath(t *testing.T) {
 	// Search range too large to converge within the probe budget: without a
 	// failed confirmation there is no verdict - report nothing and keep the
 	// pre-search candidate for later hops.
-	s := NewMTUProbeState(65536, MinMTU)
+	s := NewMTUProbeState(1<<20, MinMTU)
 	respond := func(size int) MTUProbeEvent {
 		if size == MinMTU {
 			return MTUProbeEvent{Type: MTUEventHopReply}
@@ -364,10 +365,31 @@ func TestMTUProbeState_UnconfirmedSearchBail_DoesNotPoisonPath(t *testing.T) {
 	if d.MTU != 0 || d.Blackhole {
 		t.Errorf("Done = {MTU:%d Blackhole:%v}, want {MTU:0 Blackhole:false} (nothing confirmed)", d.MTU, d.Blackhole)
 	}
-	if s.Candidate != 65536 {
-		t.Errorf("Candidate = %d, want 65536 (unconfirmed search must not lower the path estimate)", s.Candidate)
+	if s.Candidate != 1<<20 {
+		t.Errorf("Candidate = %d, want %d (unconfirmed search must not lower the path estimate)", s.Candidate, 1<<20)
 	}
 	if probes > MTUMaxProbesPerTTL {
 		t.Errorf("probes = %d, want <= %d", probes, MTUMaxProbesPerTTL)
+	}
+}
+
+func TestMTUSearch_Jumbo_Converges(t *testing.T) {
+	for _, start := range []int{9000, 65535} {
+		t.Run(fmt.Sprintf("start_%d", start), func(t *testing.T) {
+			s := NewMTUProbeState(start, MinMTU)
+			respond := pathWithMTU(1400, func(size int) MTUProbeEvent {
+				return MTUProbeEvent{Type: MTUEventTimeout}
+			})
+			d, probes := driveTTL(t, s, respond)
+			if !d.Blackhole {
+				t.Errorf("start=%d: Blackhole = false, want true", start)
+			}
+			if d.MTU < 1392 || d.MTU > 1400 {
+				t.Errorf("start=%d: MTU = %d, want in [1392, 1400]", start, d.MTU)
+			}
+			if probes > MTUMaxProbesPerTTL {
+				t.Errorf("start=%d: probes = %d, want <= %d", start, probes, MTUMaxProbesPerTTL)
+			}
+		})
 	}
 }

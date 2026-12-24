@@ -144,7 +144,7 @@ sudo gtrace -6 google.com --compare --from Paris
 | `--detect-nat` | Enable NAT detection via TTL analysis | false |
 | `--ecmp-flows` | ECMP flow variations per hop (0=disabled) | 0 |
 | `--mtu` | Active per-hop Path MTU Discovery with black-hole detection (icmp/udp) | false |
-| `--probe-size` | Probe packet size in bytes | 64 |
+| `--probe-size` | Total IP packet size in bytes (including IP and transport headers) | 64 |
 
 `--discover-mtu` remains as a deprecated alias for `--mtu`.
 

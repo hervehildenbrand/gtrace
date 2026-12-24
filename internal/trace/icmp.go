@@ -58,6 +58,9 @@ func (t *ICMPTracer) Trace(ctx context.Context, target net.IP, callback HopCallb
 			return nil, fmt.Errorf("failed to set DF bit: %w", err)
 		}
 		mtuState = newMTUStateForTarget(target)
+		if err := raiseSocketBuffers(pc, max(mtuState.Candidate+1024, 65536)); err != nil {
+			return nil, fmt.Errorf("failed to raise socket buffers: %w", err)
+		}
 	}
 
 	sentAny := false
@@ -178,17 +181,16 @@ func (t *ICMPTracer) Trace(ctx context.Context, target net.IP, callback HopCallb
 		}
 
 		if reached {
-			result.ReachedTarget = true
+			finishReached(result, h, mtuState)
+			break
+		}
+		if blockedAt(h) {
 			break
 		}
 	}
 
 	if !result.ReachedTarget && ctx.Err() != nil {
 		return result, ctx.Err()
-	}
-
-	if mtuState != nil && result.ReachedTarget {
-		result.PathMTU = mtuState.Candidate
 	}
 
 	result.EndTime = time.Now()
@@ -381,15 +383,15 @@ func (t *ICMPTracer) buildEchoRequest(ttl, seq int) *icmp.Message {
 		Body: &icmp.Echo{
 			ID:   t.id,
 			Seq:  seq,
-			Data: []byte(fmt.Sprintf("gtr-%d-%d-%d", time.Now().UnixNano(), ttl, seq)),
+			Data: []byte(fmt.Sprintf("gtr-%d-%d", ttl, seq)),
 		},
 	}
 }
 
 // buildEchoRequestForIP creates an ICMP Echo Request message for the given IP version.
 // When flowID > 0, extra bytes are appended to vary the ICMP checksum for ECMP path
-// diversity. When mtuSize > 0, the payload is padded so the packet's total IP-layer
-// size (IP header + ICMP header + payload) equals mtuSize.
+// diversity. When mtuSize > 0 (or config.ProbeSize > 0), the payload is padded so
+// the packet's total IP-layer size (IP header + ICMP header + payload) matches it.
 func (t *ICMPTracer) buildEchoRequestForIP(ttl, seq int, target net.IP, flowID, mtuSize int) *icmp.Message {
 	var msgType icmp.Type
 	if IsIPv6(target) {
@@ -398,7 +400,7 @@ func (t *ICMPTracer) buildEchoRequestForIP(ttl, seq int, target net.IP, flowID, 
 		msgType = ipv4.ICMPTypeEcho
 	}
 
-	payload := []byte(fmt.Sprintf("gtr-%d-%d-%d", time.Now().UnixNano(), ttl, seq))
+	payload := []byte(fmt.Sprintf("gtr-%d-%d", ttl, seq))
 	if flowID > 0 {
 		// Append flow-specific bytes to vary ICMP checksum for ECMP
 		flowBytes := make([]byte, 4)
@@ -409,17 +411,15 @@ func (t *ICMPTracer) buildEchoRequestForIP(ttl, seq int, target net.IP, flowID, 
 		payload = append(payload, flowBytes...)
 	}
 
-	// Pad payload to reach desired probe size
-	if mtuSize > 0 {
-		targetPayload := mtuSize - IPHeaderSize(target) - 8 // ICMP header is 8 bytes
+	// Pad payload so total IP-layer size equals mtuSize or ProbeSize.
+	targetSize := mtuSize
+	if targetSize == 0 {
+		targetSize = t.config.ProbeSize
+	}
+	if targetSize > 0 {
+		targetPayload := targetSize - IPHeaderSize(target) - 8 // ICMP header is 8 bytes
 		if targetPayload > len(payload) {
 			payload = append(payload, make([]byte, targetPayload-len(payload))...)
-		}
-	} else if t.config.ProbeSize > 0 {
-		currentSize := len(payload) + 8 // ICMP header is 8 bytes
-		if t.config.ProbeSize > currentSize {
-			padding := make([]byte, t.config.ProbeSize-currentSize)
-			payload = append(payload, padding...)
 		}
 	}
 
@@ -485,6 +485,34 @@ func isDestUnreachable(msgType icmp.Type, target net.IP) bool {
 		return msgType == ipv6.ICMPTypeDestinationUnreachable
 	}
 	return msgType == ipv4.ICMPTypeDestinationUnreachable
+}
+
+// blockedAt reports whether every responding probe at h is a blocking
+// Destination Unreachable reply (anything other than IPv4 Fragmentation Needed).
+func blockedAt(h *hop.Hop) bool {
+	if h == nil {
+		return false
+	}
+	responded := false
+	for _, p := range h.Probes {
+		if p.Timeout {
+			continue
+		}
+		responded = true
+		if p.ICMPType != 3 || (p.ICMPCode == 4 && !IsIPv6(p.IP)) {
+			return false
+		}
+	}
+	return responded
+}
+
+// finishReached marks the trace as complete and, when MTU discovery is active,
+// copies only the target hop's confirmed MTU to result.PathMTU.
+func finishReached(result *hop.TraceResult, h *hop.Hop, mtuState *MTUProbeState) {
+	result.ReachedTarget = true
+	if mtuState != nil {
+		result.PathMTU = h.MTU
+	}
 }
 
 // isPacketTooBig checks if the ICMP type is Packet Too Big (IPv6 only;

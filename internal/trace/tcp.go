@@ -127,6 +127,9 @@ func (t *TCPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 			result.ReachedTarget = true
 			break
 		}
+		if blockedAt(h) {
+			break
+		}
 	}
 
 	if !result.ReachedTarget && ctx.Err() != nil {
