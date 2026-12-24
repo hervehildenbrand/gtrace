@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -44,7 +45,10 @@ func TestChecker_NewVersionAvailable(t *testing.T) {
 	defer srv.Close()
 
 	c := &Checker{baseURL: srv.URL, httpClient: srv.Client()}
-	result := c.Check(context.Background(), "0.5.0")
+	result, err := c.Check(context.Background(), "0.5.0")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -79,7 +83,10 @@ func TestChecker_ReadsAssetDigest(t *testing.T) {
 	defer srv.Close()
 
 	c := &Checker{baseURL: srv.URL, httpClient: srv.Client()}
-	result := c.Check(context.Background(), "0.5.0")
+	result, err := c.Check(context.Background(), "0.5.0")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
@@ -96,17 +103,23 @@ func TestChecker_AlreadyLatest(t *testing.T) {
 	defer srv.Close()
 
 	c := &Checker{baseURL: srv.URL, httpClient: srv.Client()}
-	result := c.Check(context.Background(), "0.5.0")
+	result, err := c.Check(context.Background(), "0.5.0")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if result != nil {
 		t.Errorf("expected nil result when already latest, got %+v", result)
 	}
 }
 
-func TestChecker_NetworkError_ReturnsNil(t *testing.T) {
+func TestChecker_NetworkError_ReturnsError(t *testing.T) {
 	c := &Checker{baseURL: "http://127.0.0.1:1", httpClient: http.DefaultClient}
-	result := c.Check(context.Background(), "0.5.0")
+	result, err := c.Check(context.Background(), "0.5.0")
 	if result != nil {
-		t.Errorf("expected nil on network error, got %+v", result)
+		t.Errorf("expected nil result on network error, got %+v", result)
+	}
+	if err == nil {
+		t.Fatal("expected error on network error, got nil")
 	}
 }
 
@@ -122,7 +135,10 @@ func TestChecker_DevVersion_FindsUpdate(t *testing.T) {
 	defer srv.Close()
 
 	c := &Checker{baseURL: srv.URL, httpClient: srv.Client()}
-	result := c.Check(context.Background(), "dev")
+	result, err := c.Check(context.Background(), "dev")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if result == nil {
 		t.Fatal("expected non-nil result for dev version when release exists")
 	}
@@ -155,15 +171,66 @@ func TestGetAssetName(t *testing.T) {
 	}
 }
 
-func TestChecker_ServerError_ReturnsNil(t *testing.T) {
+func TestChecker_ServerError_ReturnsError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
 	c := &Checker{baseURL: srv.URL, httpClient: srv.Client()}
-	result := c.Check(context.Background(), "0.5.0")
+	result, err := c.Check(context.Background(), "0.5.0")
 	if result != nil {
-		t.Errorf("expected nil on server error, got %+v", result)
+		t.Errorf("expected nil result on server error, got %+v", result)
+	}
+	if err == nil {
+		t.Fatal("expected error on server error, got nil")
+	}
+	if !strings.Contains(err.Error(), "500") {
+		t.Errorf("error %q does not include status code 500", err.Error())
+	}
+}
+
+func TestChecker_InvalidJSON_ReturnsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{not json"))
+	}))
+	defer srv.Close()
+
+	c := &Checker{baseURL: srv.URL, httpClient: srv.Client()}
+	result, err := c.Check(context.Background(), "0.5.0")
+	if result != nil {
+		t.Errorf("expected nil result on invalid JSON, got %+v", result)
+	}
+	if err == nil {
+		t.Fatal("expected error on invalid JSON, got nil")
+	}
+}
+
+func TestChecker_InvalidTag_ReturnsError(t *testing.T) {
+	srv := newTestServer(t, githubRelease{
+		TagName: "not-a-version",
+		HTMLURL: "https://github.com/hervehildenbrand/gtrace/releases/tag/bad",
+	})
+	defer srv.Close()
+
+	c := &Checker{baseURL: srv.URL, httpClient: srv.Client()}
+	result, err := c.Check(context.Background(), "0.5.0")
+	if result != nil {
+		t.Errorf("expected nil result on invalid tag, got %+v", result)
+	}
+	if err == nil {
+		t.Fatal("expected error on invalid tag, got nil")
+	}
+}
+
+func TestChecker_InvalidCurrentVersion_ReturnsError(t *testing.T) {
+	c := &Checker{baseURL: "http://127.0.0.1:1", httpClient: http.DefaultClient}
+	result, err := c.Check(context.Background(), "not-a-version")
+	if result != nil {
+		t.Errorf("expected nil result on invalid current version, got %+v", result)
+	}
+	if err == nil {
+		t.Fatal("expected error on invalid current version, got nil")
 	}
 }

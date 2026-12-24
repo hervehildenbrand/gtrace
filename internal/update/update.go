@@ -39,31 +39,31 @@ func NewChecker() *Checker {
 }
 
 // Check queries GitHub for the latest release and compares it to currentVersion.
-// Returns nil if no update is available, or if the check fails for any reason.
-func (c *Checker) Check(ctx context.Context, currentVersion string) *CheckResult {
+// Returns (nil, nil) if already on the latest version, or (nil, err) if the check fails.
+func (c *Checker) Check(ctx context.Context, currentVersion string) (*CheckResult, error) {
 	// Treat "dev" builds as 0.0.0 so any release is considered an upgrade.
 	if currentVersion == "dev" {
 		currentVersion = "0.0.0"
 	}
 	current, err := ParseVersion(currentVersion)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("parse current version: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL, nil)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("fetch latest release: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
 	var release struct {
@@ -76,16 +76,16 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) *CheckResult
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return nil
+		return nil, fmt.Errorf("decode release response: %w", err)
 	}
 
 	latest, err := ParseVersion(release.TagName)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("parse release tag %q: %w", release.TagName, err)
 	}
 
 	if !latest.IsNewer(current) {
-		return nil
+		return nil, nil
 	}
 
 	result := &CheckResult{
@@ -105,7 +105,7 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) *CheckResult
 		}
 	}
 
-	return result
+	return result, nil
 }
 
 // getAssetName returns the expected archive name for the current platform.
