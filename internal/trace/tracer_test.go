@@ -3,6 +3,7 @@ package trace
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,6 +59,60 @@ func TestTracerConfig_Validate_RejectsNegativeTimeout(t *testing.T) {
 	if err == nil {
 		t.Error("expected error for negative timeout")
 	}
+}
+
+func TestConfigValidate_Bounds(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{"max hops 0", func(c *Config) { c.MaxHops = 0 }, true},
+		{"max hops 256", func(c *Config) { c.MaxHops = 256 }, true},
+		{"max hops 1", func(c *Config) { c.MaxHops = 1 }, false},
+		{"max hops 255", func(c *Config) { c.MaxHops = 255 }, false},
+		{"udp port 0", func(c *Config) { c.Protocol = ProtocolUDP; c.Port = 0 }, true},
+		{"udp port 65536", func(c *Config) { c.Protocol = ProtocolUDP; c.Port = 65536 }, true},
+		{"tcp port 0", func(c *Config) { c.Protocol = ProtocolTCP; c.Port = 0 }, true},
+		{"tcp port 65536", func(c *Config) { c.Protocol = ProtocolTCP; c.Port = 65536 }, true},
+		{"icmp port 0", func(c *Config) { c.Protocol = ProtocolICMP; c.Port = 0 }, false},
+		{"negative ecmp flows", func(c *Config) { c.ECMPFlows = -1 }, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tt.mutate(cfg)
+			err := cfg.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfigValidate_TCPCombinations(t *testing.T) {
+	t.Run("tcp with discover mtu", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Protocol = ProtocolTCP
+		cfg.DiscoverMTU = true
+		err := cfg.Validate()
+		if err == nil {
+			t.Fatal("expected error for TCP with DiscoverMTU")
+		}
+		if !strings.Contains(err.Error(), "icmp or udp") {
+			t.Errorf("error = %v, want substring %q", err, "icmp or udp")
+		}
+	})
+
+	t.Run("tcp with ecmp flows", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Protocol = ProtocolTCP
+		cfg.ECMPFlows = 4
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected error for TCP with ECMPFlows > 0")
+		}
+	})
 }
 
 func TestResolveTarget_ResolvesHostname(t *testing.T) {

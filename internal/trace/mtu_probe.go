@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"context"
 	"net"
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
@@ -17,7 +18,7 @@ import (
 const (
 	// MTUMaxProbesPerTTL caps the probes spent discovering one hop's MTU
 	// (sized to fit a full black-hole search plus its confirmation probe).
-	MTUMaxProbesPerTTL = 12
+	MTUMaxProbesPerTTL = 18
 
 	// MTUConvergence is the binary-search window below which we stop.
 	MTUConvergence = 8
@@ -230,7 +231,7 @@ func classifyMTUProbe(pr *probeResult, err error) MTUProbeEvent {
 		return MTUProbeEvent{Type: MTUEventTimeout}
 	}
 	switch {
-	case pr.ICMPType == 3 && pr.ICMPCode == 4: // IPv4 Fragmentation Needed
+	case !IsIPv6(pr.IP) && pr.ICMPType == 3 && pr.ICMPCode == 4: // IPv4 Fragmentation Needed
 		return MTUProbeEvent{Type: MTUEventFragNeeded, ReportedMTU: pr.MTU}
 	case pr.ICMPType == 2: // ICMPv6 Packet Too Big
 		return MTUProbeEvent{Type: MTUEventFragNeeded, ReportedMTU: pr.MTU}
@@ -243,13 +244,19 @@ func classifyMTUProbe(pr *probeResult, err error) MTUProbeEvent {
 // probe of the given total IP-layer size and returns the outcome. The
 // returned probeResult is the last hop reply (nil if the hop never replied),
 // so callers record the hop's identity rather than a frag-needed reporter's.
-func runMTUDiscovery(state *MTUProbeState, send func(size int) (MTUProbeEvent, *probeResult)) (MTUProbeDecision, *probeResult) {
+func runMTUDiscovery(ctx context.Context, state *MTUProbeState, send func(size int) (MTUProbeEvent, *probeResult)) (MTUProbeDecision, *probeResult) {
 	size := state.Candidate
 	var lastReply *probeResult
 	for {
+		if ctx.Err() != nil {
+			return MTUProbeDecision{Action: MTUActionDone}, lastReply
+		}
 		ev, pr := send(size)
 		if ev.Type == MTUEventHopReply && pr != nil {
 			lastReply = pr
+		}
+		if ctx.Err() != nil {
+			return MTUProbeDecision{Action: MTUActionDone}, lastReply
 		}
 		d := state.Next(ev)
 		if d.Action == MTUActionDone {

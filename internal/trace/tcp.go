@@ -49,26 +49,33 @@ func (t *TCPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 	}
 	defer icmpConn.Close()
 
+	sentAny := false
 	for ttl := 1; ttl <= t.config.MaxHops; ttl++ {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return result, ctx.Err()
-		default:
 		}
 
 		h := hop.NewHop(ttl)
 		reached := false
 
 		for i := 0; i < t.config.PacketsPerHop; i++ {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
 			pr, err := t.sendProbe(icmpConn, target, ttl, i)
 			if err != nil {
-				if isTimeout(err) {
+				if isLocalSendError(err) {
+					if !sentAny {
+						return result, err
+					}
 					h.AddTimeout()
-				} else {
-					h.AddTimeout()
+					continue
 				}
+				sentAny = true
+				h.AddTimeout()
 				continue
 			}
+			sentAny = true
 
 			probe := hop.Probe{IP: pr.IP, RTT: pr.RTT, ResponseTTL: pr.ResponseTTL, IPID: pr.IPID, ICMPType: pr.ICMPType, ICMPCode: pr.ICMPCode, OriginalTTL: pr.OriginalTTL, TransportInfo: pr.TransportInfo}
 			h.Probes = append(h.Probes, probe)
@@ -120,6 +127,13 @@ func (t *TCPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 			result.ReachedTarget = true
 			break
 		}
+		if blockedAt(h) {
+			break
+		}
+	}
+
+	if !result.ReachedTarget && ctx.Err() != nil {
+		return result, ctx.Err()
 	}
 
 	result.EndTime = time.Now()
@@ -158,12 +172,18 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 
 	// Initiate TCP connection (will send SYN)
 	err = connectSocket(fd, sa)
-	// Connect will return EINPROGRESS for non-blocking socket
-	if err != nil && !isErrInProgress(err) {
-		// Check if we got a connection refused (RST) - means target reached
-		if isErrConnRefused(err) {
-			return &probeResult{IP: target, RTT: time.Since(start)}, nil
-		}
+	if err == nil || isErrConnRefused(err) {
+		return &probeResult{IP: target, RTT: time.Since(start)}, nil
+	}
+	// Non-blocking connect returns EINPROGRESS while the handshake is in flight;
+	// any other immediate error (e.g. ENETUNREACH) means the probe failed.
+	if !isErrInProgress(err) {
+		return nil, fmt.Errorf("connect failed: %w", err)
+	}
+
+	srcPort, err := localPort(fd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get local TCP port: %w", err)
 	}
 
 	deadline := start.Add(t.config.Timeout)
@@ -178,15 +198,16 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 	}
 
 	// Wait for ICMP response or TCP connection.
-	// Use short ICMP read intervals so we can poll the TCP socket
-	// between reads. Without this, SYN-ACK detection would be delayed
-	// until the full ICMP timeout expires.
-	const icmpPollInterval = 5 * time.Millisecond
-
+	// Use short ICMP read intervals scaled to elapsed time so we can poll the
+	// TCP socket between reads without delaying fast SYN-ACK/RST detection.
 	reply := make([]byte, 1500)
+	state := connPending
 	for {
-		// Check if TCP connection completed (SYN-ACK received)
-		if t.checkTCPConnection(fd) {
+		// Poll the TCP socket until it reaches the target or fails permanently.
+		// Once connFailed is observed, SO_ERROR has been cleared by the kernel,
+		// so re-polling would misreport the cleared error as connected.
+		state = nextConnState(state, fd)
+		if state == connReached {
 			return &probeResult{IP: target, RTT: time.Since(start)}, nil
 		}
 
@@ -194,8 +215,7 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 			return nil, &timeoutError{}
 		}
 
-		// Use a short read deadline so we can poll TCP between ICMP reads
-		icmpDeadline := time.Now().Add(icmpPollInterval)
+		icmpDeadline := time.Now().Add(icmpSlice(time.Since(start)))
 		if icmpDeadline.After(deadline) {
 			icmpDeadline = deadline
 		}
@@ -220,7 +240,7 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 			if isTimeout(err) {
 				continue // Loop back to check TCP and deadline
 			}
-			continue
+			return nil, err
 		}
 
 		end := time.Now()
@@ -237,15 +257,8 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 		// Check for Time Exceeded (intermediate hop)
 		if isTimeExceeded(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.TimeExceeded); ok {
-				if t.isOurProbeForIP(body.Data, port, target) {
-					var mplsLabels []hop.MPLSLabel
-					var ifInfo *hop.InterfaceInfo
-					if n > 8 {
-						if ext := ExtractICMPExtensionsFromData(reply[8:n]); ext != nil {
-							mplsLabels = ext.MPLS
-							ifInfo = ext.InterfaceInfo
-						}
-					}
+				if matchPorts(body.Data, syscall.IPPROTO_TCP, srcPort, port) {
+					mplsLabels, ifInfo := convertExtensions(body.Extensions)
 					ipid := ExtractIPID(body.Data)
 					origTTL := ExtractOriginalTTL(body.Data)
 					ipHdrSize := IPHeaderSize(target)
@@ -261,15 +274,16 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 		// Check for Destination Unreachable (target reached but filtered)
 		if isDestUnreachable(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.DstUnreach); ok {
-				if t.isOurProbeForIP(body.Data, port, target) {
-					// Check for Fragmentation Needed (Code 4) with MTU discovery
+				if matchPorts(body.Data, syscall.IPPROTO_TCP, srcPort, port) {
+					// Check for IPv4 Fragmentation Needed (Code 4) with MTU discovery
 					var mtu int
-					if rm.Code == 4 && t.config.DiscoverMTU && n >= 8 {
+					if !isV6 && rm.Code == 4 && t.config.DiscoverMTU && n >= 8 {
 						mtu = int(reply[6])<<8 | int(reply[7])
 						if mtu < MinMTU {
 							mtu = 0
 						}
 					}
+					mplsLabels, ifInfo := convertExtensions(body.Extensions)
 					ipid := ExtractIPID(body.Data)
 					origTTL := ExtractOriginalTTL(body.Data)
 					ipHdrSize := IPHeaderSize(target)
@@ -277,7 +291,7 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 					if t.config.Decode {
 						transportInfo = ExtractTransportInfo(body.Data, ipHdrSize, string(t.config.Protocol))
 					}
-					return &probeResult{IP: peerIP, RTT: rtt, ResponseTTL: responseTTL, MTU: mtu, IPID: ipid, ICMPType: 3, ICMPCode: rm.Code, OriginalTTL: origTTL, TransportInfo: transportInfo}, nil
+					return &probeResult{IP: peerIP, RTT: rtt, MPLS: mplsLabels, ResponseTTL: responseTTL, MTU: mtu, IPID: ipid, ICMPType: 3, ICMPCode: rm.Code, OriginalTTL: origTTL, InterfaceInfo: ifInfo, TransportInfo: transportInfo}, nil
 				}
 			}
 		}
@@ -295,49 +309,56 @@ func (t *TCPTracer) getTCPID() int {
 	return t.id
 }
 
-// checkTCPConnection checks if the TCP connection has completed.
-func (t *TCPTracer) checkTCPConnection(fd socketFD) bool {
-	// Use select with zero timeout to check if socket is writable
-	// A non-blocking socket becomes writable when connection completes (or fails)
-	ready, err := selectWrite(socketFDInt(fd))
+// connState represents the observed state of a non-blocking TCP connect probe.
+type connState int
+
+const (
+	connPending connState = iota
+	connReached
+	connFailed
+)
+
+// nextConnState polls fd unless a terminal failure has already been latched.
+func nextConnState(prev connState, fd socketFD) connState {
+	if prev == connFailed {
+		return connFailed
+	}
+	return tcpConnState(fd)
+}
+
+// tcpConnState checks whether the non-blocking TCP connection completed,
+// was refused (target reached), failed, or is still pending.
+func tcpConnState(fd socketFD) connState {
+	ready, err := pollWritable(socketFDInt(fd))
 	if err != nil || !ready {
-		return false
+		return connPending
 	}
 
-	// Socket is writable - check SO_ERROR to see if connection succeeded or failed
+	// Socket is writable or errored - check SO_ERROR once (reading clears it).
 	val, err := getSocketError(fd)
 	if err != nil {
-		return false
+		return connFailed
 	}
-	// val == 0 means connected, ECONNREFUSED means RST received (target reached)
-	return val == 0 || val == int(errConnRefused)
+	// val == 0 means connected, ECONNREFUSED means RST received (target reached).
+	if val == 0 || val == int(errConnRefused) {
+		return connReached
+	}
+	return connFailed
 }
 
-// isOurProbe checks if the ICMP response contains our original TCP packet (IPv4 only, for backward compatibility).
-func (t *TCPTracer) isOurProbe(data []byte, expectedPort int) bool {
-	// Data contains original IP header (20 bytes) + TCP header
-	if len(data) < 24 {
-		return false
+// icmpSlice returns the ICMP read wait window for the current probe age,
+// clamped to [200µs, 5ms].
+func icmpSlice(elapsed time.Duration) time.Duration {
+	const (
+		minSlice = 200 * time.Microsecond
+		maxSlice = 5 * time.Millisecond
+	)
+	d := elapsed / 10
+	if d < minSlice {
+		return minSlice
 	}
-
-	// Extract destination port from TCP header (offset 22-23 in the returned data)
-	// IP header is 20 bytes, TCP dest port is at offset 2 in TCP header
-	dstPort := int(data[22])<<8 | int(data[23])
-	return dstPort == expectedPort
-}
-
-// isOurProbeForIP checks if the ICMP response contains our original TCP packet.
-// Handles both IPv4 (20 byte header) and IPv6 (40 byte header).
-func (t *TCPTracer) isOurProbeForIP(data []byte, expectedPort int, target net.IP) bool {
-	ipHdrSize := IPHeaderSize(target)
-	minLen := ipHdrSize + 4 // Need IP header + at least 4 bytes of TCP header (for dest port)
-	if len(data) < minLen {
-		return false
+	if d > maxSlice {
+		return maxSlice
 	}
-
-	// Extract destination port from TCP header
-	// TCP dest port is at offset 2 in TCP header
-	portOffset := ipHdrSize + 2
-	dstPort := int(data[portOffset])<<8 | int(data[portOffset+1])
-	return dstPort == expectedPort
+	return d
 }

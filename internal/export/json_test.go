@@ -195,6 +195,30 @@ func TestJSONExporter_Export_AllICMPCodes(t *testing.T) {
 	}
 }
 
+func TestJSONExporter_Export_IPv6ICMPCodes(t *testing.T) {
+	tr := hop.NewTraceResult("x", "2001:db8::1")
+	h := hop.NewHop(1)
+	h.Probes = append(h.Probes, hop.Probe{
+		IP: net.ParseIP("2001:db8::1"), RTT: time.Millisecond,
+		ICMPType: 3, ICMPCode: 2, // IPv6 beyond scope
+	})
+	tr.AddHop(h)
+
+	exporter := NewJSONExporter()
+	var buf bytes.Buffer
+	if err := exporter.Export(&buf, tr); err != nil {
+		t.Fatalf("export failed: %v", err)
+	}
+
+	var result ExportedTrace
+	if err := json.Unmarshal(buf.Bytes(), &result); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if result.Hops[0].ICMPCode != "beyond_scope" {
+		t.Errorf("IPv6 code 2: expected %q, got %q", "beyond_scope", result.Hops[0].ICMPCode)
+	}
+}
+
 func TestJSONExport_DecodeField(t *testing.T) {
 	tr := &hop.TraceResult{
 		Hops: []*hop.Hop{{

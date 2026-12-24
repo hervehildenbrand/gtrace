@@ -141,17 +141,8 @@ func (r *SimpleRenderer) icmpCodeIndicator(h *hop.Hop) string {
 	for i := len(h.Probes) - 1; i >= 0; i-- {
 		p := h.Probes[i]
 		if p.ICMPType == 3 {
-			switch p.ICMPCode {
-			case 0:
-				return "[!N]"
-			case 1:
-				return "[!H]"
-			case 3:
-				return "[!P]"
-			case 4:
-				return "[!F]"
-			case 9, 10, 13:
-				return "[!X]"
+			if ind := hop.DecodeUnreach(p.IP, p.ICMPCode).Indicator; ind != "" {
+				return ind
 			}
 		}
 	}

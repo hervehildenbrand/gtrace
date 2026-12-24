@@ -1,13 +1,27 @@
 package trace
 
-// ExtractOriginalTTL extracts the TTL field from an original IPv4 header
-// contained in an ICMP error response's body.Data. TTL is byte 8 of the
-// IPv4 header. Returns -1 if data is too short.
+// ExtractOriginalTTL extracts the TTL (IPv4, byte 8) or Hop Limit (IPv6,
+// byte 7) field from an original IP header contained in an ICMP error
+// response's body.Data. Returns -1 if data is too short or the IP version is
+// unknown.
 func ExtractOriginalTTL(data []byte) int {
-	if len(data) < 9 {
+	if len(data) == 0 {
 		return -1
 	}
-	return int(data[8])
+	switch data[0] >> 4 {
+	case 4:
+		if len(data) < 9 {
+			return -1
+		}
+		return int(data[8])
+	case 6:
+		if len(data) < 8 {
+			return -1
+		}
+		return int(data[7])
+	default:
+		return -1
+	}
 }
 
 // IsTTLManipulated compares the TTL we sent with the TTL returned in the

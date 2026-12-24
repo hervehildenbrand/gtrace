@@ -147,7 +147,7 @@ func formatHop(sb *strings.Builder, h *hop.Hop) {
 	// ICMP code (check first non-timeout probe)
 	for _, p := range h.Probes {
 		if !p.Timeout && p.ICMPType == 3 {
-			codeText := icmpCodeText(p.ICMPCode)
+			codeText := hop.DecodeUnreach(p.IP, p.ICMPCode).Text
 			if codeText != "" {
 				fmt.Fprintf(sb, "    [ICMP: %s (code %d)]\n", codeText, p.ICMPCode)
 			}
@@ -261,7 +261,7 @@ func formatMTRStats(stats map[int]*display.HopStats, cycles int, target string) 
 
 		// ICMP code indicator
 		if s.LastICMPType == 3 {
-			codeText := icmpCodeText(s.LastICMPCode)
+			codeText := hop.DecodeUnreach(s.LastIP, s.LastICMPCode).Text
 			if codeText != "" {
 				fmt.Fprintf(&sb, "    [icmp_code: %d, icmp_code_text: %s]\n", s.LastICMPCode, codeText)
 			}
@@ -503,25 +503,5 @@ func formatTransportInfo(sb *strings.Builder, ti *hop.TransportInfo) {
 
 	if len(parts) > 0 {
 		fmt.Fprintf(sb, "    [%s]\n", strings.Join(parts, " "))
-	}
-}
-
-// icmpCodeText returns a human-readable description of an ICMP Dest Unreachable code.
-func icmpCodeText(code int) string {
-	switch code {
-	case 0:
-		return "network unreachable"
-	case 1:
-		return "host unreachable"
-	case 2:
-		return "protocol unreachable"
-	case 3:
-		return "port unreachable"
-	case 4:
-		return "fragmentation needed"
-	case 9, 10, 13:
-		return "admin prohibited"
-	default:
-		return ""
 	}
 }

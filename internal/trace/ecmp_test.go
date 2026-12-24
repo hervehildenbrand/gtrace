@@ -1,7 +1,9 @@
 package trace
 
 import (
+	"encoding/binary"
 	"net"
+	"syscall"
 	"testing"
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
@@ -110,5 +112,52 @@ func TestGenerateFlowID(t *testing.T) {
 			t.Errorf("duplicate flow ID generated: %d", id)
 		}
 		ids[id] = true
+	}
+}
+
+func TestUDPFlow_LateReplyIgnored(t *testing.T) {
+	makeQuotedUDP := func(ipv6 bool, proto byte, udpLen uint16, l4Size int) []byte {
+		ipLen := 20
+		if ipv6 {
+			ipLen = 40
+		}
+		buf := make([]byte, ipLen+l4Size)
+		if ipv6 {
+			buf[0] = 0x60
+			buf[6] = proto
+		} else {
+			buf[0] = 0x45
+			buf[9] = proto
+		}
+		if l4Size >= 4 {
+			binary.BigEndian.PutUint16(buf[ipLen:ipLen+2], 51234)
+			binary.BigEndian.PutUint16(buf[ipLen+2:ipLen+4], 33441)
+		}
+		if l4Size >= 6 {
+			binary.BigEndian.PutUint16(buf[ipLen+4:ipLen+6], udpLen)
+		}
+		return buf
+	}
+
+	tests := []struct {
+		name string
+		data []byte
+		want int
+		ok   bool
+	}{
+		{"ipv4 matching length", makeQuotedUDP(false, syscall.IPPROTO_UDP, 20, 8), 20, true},
+		{"ipv4 late reply different length", makeQuotedUDP(false, syscall.IPPROTO_UDP, 19, 8), 20, false},
+		{"ipv6 matching length", makeQuotedUDP(true, syscall.IPPROTO_UDP, 28, 8), 28, true},
+		{"ipv6 late reply different length", makeQuotedUDP(true, syscall.IPPROTO_UDP, 27, 8), 28, false},
+		{"truncated l4 header", makeQuotedUDP(false, syscall.IPPROTO_UDP, 20, 5), 20, false},
+		{"wrong protocol tcp", makeQuotedUDP(false, syscall.IPPROTO_TCP, 20, 8), 20, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := matchUDPLength(tt.data, tt.want); got != tt.ok {
+				t.Errorf("matchUDPLength(..., %d) = %v, want %v", tt.want, got, tt.ok)
+			}
+		})
 	}
 }

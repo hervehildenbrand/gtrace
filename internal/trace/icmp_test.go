@@ -1,10 +1,12 @@
 package trace
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/hervehildenbrand/gtrace/pkg/hop"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -264,9 +266,190 @@ func TestICMPTracer_BuildEchoRequest_ProbeSize(t *testing.T) {
 		t.Fatalf("failed to marshal: %v", err)
 	}
 
-	// Total ICMP packet should be at least ProbeSize bytes
-	if len(data) < 100 {
-		t.Errorf("packet size = %d, want >= 100", len(data))
+	// Total IP packet size (IP header + ICMP message) should equal ProbeSize.
+	if got := IPHeaderSize(target) + len(data); got != 100 {
+		t.Errorf("total IP packet size = %d, want 100", got)
+	}
+}
+
+func TestBlockedAt(t *testing.T) {
+	v4 := net.ParseIP("203.0.113.1")
+	v6 := net.ParseIP("2001:db8::1")
+
+	tests := []struct {
+		name string
+		hop  *hop.Hop
+		want bool
+	}{
+		{"nil hop", nil, false},
+		{"empty hop", hop.NewHop(1), false},
+		{"silent all-timeout hop", &hop.Hop{TTL: 1, Probes: []hop.Probe{{Timeout: true}, {Timeout: true}}}, false},
+		{"all dest unreach admin prohibited", &hop.Hop{TTL: 1, Probes: []hop.Probe{
+			{IP: v4, ICMPType: 3, ICMPCode: 13},
+			{IP: v4, ICMPType: 3, ICMPCode: 1},
+		}}, true},
+		{"timeout plus dest unreach", &hop.Hop{TTL: 1, Probes: []hop.Probe{
+			{Timeout: true},
+			{IP: v4, ICMPType: 3, ICMPCode: 13},
+		}}, true},
+		{"one time exceeded among dest unreach", &hop.Hop{TTL: 1, Probes: []hop.Probe{
+			{IP: v4, ICMPType: 3, ICMPCode: 13},
+			{IP: v4, ICMPType: 11, ICMPCode: 0},
+		}}, false},
+		{"echo reply", &hop.Hop{TTL: 1, Probes: []hop.Probe{
+			{IP: v4, ICMPType: 0, ICMPCode: 0},
+		}}, false},
+		{"packet too big", &hop.Hop{TTL: 1, Probes: []hop.Probe{
+			{IP: v6, ICMPType: 2, ICMPCode: 0},
+		}}, false},
+		{"ipv4 code 4 frag needed", &hop.Hop{TTL: 1, Probes: []hop.Probe{
+			{IP: v4, ICMPType: 3, ICMPCode: 4},
+		}}, false},
+		{"ipv6 code 4 port unreachable", &hop.Hop{TTL: 1, Probes: []hop.Probe{
+			{IP: v6, ICMPType: 3, ICMPCode: 4},
+		}}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := blockedAt(tt.hop); got != tt.want {
+				t.Errorf("blockedAt() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPathMTU_FromTargetHop(t *testing.T) {
+	t.Run("target without confirmed MTU keeps PathMTU zero", func(t *testing.T) {
+		res := hop.NewTraceResult("203.0.113.1", "203.0.113.1")
+		h := hop.NewHop(5)
+		mtuState := NewMTUProbeState(1500, MinMTU)
+
+		finishReached(res, h, mtuState)
+
+		if !res.ReachedTarget {
+			t.Error("ReachedTarget = false, want true")
+		}
+		if res.PathMTU != 0 {
+			t.Errorf("PathMTU = %d, want 0", res.PathMTU)
+		}
+	})
+
+	t.Run("target with confirmed MTU records target hop MTU", func(t *testing.T) {
+		res := hop.NewTraceResult("203.0.113.1", "203.0.113.1")
+		h := hop.NewHop(5)
+		h.MTU = 1400
+		mtuState := NewMTUProbeState(1500, MinMTU)
+
+		finishReached(res, h, mtuState)
+
+		if !res.ReachedTarget {
+			t.Error("ReachedTarget = false, want true")
+		}
+		if res.PathMTU != 1400 {
+			t.Errorf("PathMTU = %d, want 1400", res.PathMTU)
+		}
+	})
+
+	t.Run("MTU discovery inactive leaves PathMTU zero", func(t *testing.T) {
+		res := hop.NewTraceResult("203.0.113.1", "203.0.113.1")
+		h := hop.NewHop(5)
+		h.MTU = 1400
+
+		finishReached(res, h, nil)
+
+		if !res.ReachedTarget {
+			t.Error("ReachedTarget = false, want true")
+		}
+		if res.PathMTU != 0 {
+			t.Errorf("PathMTU = %d, want 0", res.PathMTU)
+		}
+	})
+}
+
+func TestProbeSize_IsTotalIPSize(t *testing.T) {
+	targets := []struct {
+		name string
+		ip   net.IP
+	}{
+		{"ipv4", net.ParseIP("203.0.113.1")},
+		{"ipv6", net.ParseIP("2001:db8::1")},
+	}
+	sizes := []int{64, 100}
+
+	for _, target := range targets {
+		for _, size := range sizes {
+			t.Run("icmp_"+target.name, func(t *testing.T) {
+				tr := NewICMPTracer(&Config{ProbeSize: size})
+				msg := tr.buildEchoRequestForIP(30, 90, target.ip, 0, 0)
+				data, err := msg.Marshal(nil)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				if got := IPHeaderSize(target.ip) + len(data); got != size {
+					t.Errorf("total IP size = %d, want %d", got, size)
+				}
+			})
+
+			t.Run("udp_"+target.name, func(t *testing.T) {
+				tr := NewUDPTracer(&Config{ProbeSize: size})
+				payload := tr.buildPayload(30, 90, target.ip, 0)
+				if got := IPHeaderSize(target.ip) + 8 + len(payload); got != size {
+					t.Errorf("total IP size = %d, want %d", got, size)
+				}
+			})
+		}
+	}
+}
+
+func TestICMPFlow_ConstantChecksum(t *testing.T) {
+	cases := []struct {
+		name   string
+		target net.IP
+		psh    []byte
+	}{
+		{
+			name:   "ipv4",
+			target: net.ParseIP("8.8.8.8"),
+		},
+		{
+			name:   "ipv6",
+			target: net.ParseIP("2001:db8::1"),
+			psh:    icmp.IPv6PseudoHeader(net.ParseIP("2001:db8::2"), net.ParseIP("2001:db8::1")),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := NewICMPTracer(&Config{ECMPFlows: 2})
+			checksums := make(map[uint16]struct{})
+			for seq := 0; seq <= 65535; seq++ {
+				ttl := seq%30 + 1
+				msg := tr.buildEchoRequestForIP(ttl, seq, tc.target, 1, 0)
+				data, err := msg.Marshal(tc.psh)
+				if err != nil {
+					t.Fatalf("marshal seq=%d ttl=%d: %v", seq, ttl, err)
+				}
+				checksums[binary.BigEndian.Uint16(data[2:4])] = struct{}{}
+			}
+			if len(checksums) != 1 {
+				t.Fatalf("flow 1 produced %d distinct checksums across 65536 seqs and TTLs 1..30, want 1", len(checksums))
+			}
+
+			var flow1Sum uint16
+			for sum := range checksums {
+				flow1Sum = sum
+			}
+			msg2 := tr.buildEchoRequestForIP(1, 0, tc.target, 2, 0)
+			data2, err := msg2.Marshal(tc.psh)
+			if err != nil {
+				t.Fatalf("marshal flow 2: %v", err)
+			}
+			flow2Sum := binary.BigEndian.Uint16(data2[2:4])
+			if flow2Sum == flow1Sum {
+				t.Errorf("flow 2 checksum %#04x equals flow 1 checksum %#04x, want distinct", flow2Sum, flow1Sum)
+			}
+		})
 	}
 }
 

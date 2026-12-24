@@ -1075,3 +1075,37 @@ func TestRootCommand_DiscoverMTUFlagIsDeprecatedAlias(t *testing.T) {
 		t.Error("expected --discover-mtu to still set the value")
 	}
 }
+
+func TestRootCommand_ValidatesTraceConfigInDryRun(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"max-hops 0", []string{"example.com", "--max-hops", "0", "--dry-run"}, "max hops"},
+		{"max-hops 256", []string{"example.com", "--max-hops", "256", "--dry-run"}, "max hops"},
+		{"udp port 0", []string{"example.com", "--protocol", "udp", "--port", "0", "--dry-run"}, "port"},
+		{"tcp port 65536", []string{"example.com", "--protocol", "tcp", "--port", "65536", "--dry-run"}, "port"},
+		{"tcp with mtu", []string{"example.com", "--protocol", "tcp", "--mtu", "--dry-run"}, "icmp or udp"},
+		{"tcp with ecmp-flows", []string{"example.com", "--protocol", "tcp", "--ecmp-flows", "4", "--dry-run"}, "ECMP"},
+		{"invalid timeout", []string{"example.com", "--timeout", "notaduration", "--dry-run"}, "timeout"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewRootCmd("dev")
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(tt.args)
+
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected error for %v, got nil", tt.args)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %v, want substring %q", err, tt.want)
+			}
+		})
+	}
+}

@@ -67,8 +67,8 @@ func (c *Config) Validate() error {
 		return errors.New("invalid protocol: must be icmp, udp, or tcp")
 	}
 
-	if c.MaxHops <= 0 {
-		return errors.New("max hops must be positive")
+	if c.MaxHops <= 0 || c.MaxHops > 255 {
+		return errors.New("max hops must be between 1 and 255")
 	}
 
 	if c.PacketsPerHop <= 0 {
@@ -77,6 +77,30 @@ func (c *Config) Validate() error {
 
 	if c.Timeout <= 0 {
 		return errors.New("timeout must be positive")
+	}
+
+	if c.ECMPFlows < 0 {
+		return errors.New("ecmp flows must be >= 0")
+	}
+
+	switch c.Protocol {
+	case ProtocolUDP, ProtocolTCP:
+		if c.Port < 1 || c.Port > 65535 {
+			return errors.New("port must be between 1 and 65535")
+		}
+	case ProtocolICMP:
+		if c.Port < 0 || c.Port > 65535 {
+			return errors.New("port must be between 0 and 65535")
+		}
+	}
+
+	if c.Protocol == ProtocolTCP {
+		if c.DiscoverMTU {
+			return errors.New("MTU discovery is not supported with TCP probes; use icmp or udp")
+		}
+		if c.ECMPFlows > 0 {
+			return errors.New("ECMP flow variations are not supported with TCP probes")
+		}
 	}
 
 	return nil

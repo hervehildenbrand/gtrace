@@ -2,7 +2,10 @@
 
 package trace
 
-import "syscall"
+import (
+	"errors"
+	"syscall"
+)
 
 // Platform-specific error codes for Unix systems.
 var (
@@ -21,4 +24,16 @@ func isErrInProgress(err error) bool {
 // isErrConnRefused checks if the error indicates connection refused.
 func isErrConnRefused(err error) bool {
 	return err == syscall.ECONNREFUSED
+}
+
+// isLocalSendError reports whether err is a local socket/routing failure
+// rather than a transient buffer shortage, EMSGSIZE, or timeout.
+func isLocalSendError(err error) bool {
+	return errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL) ||
+		errors.Is(err, syscall.ENETDOWN)
 }
