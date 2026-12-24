@@ -16,7 +16,7 @@ import (
 	"strings"
 )
 
-const maxUpdateBytes = 200 << 20 // 200 MiB
+var maxUpdateBytes int64 = 200 << 20 // 200 MiB
 
 // SelfUpdate downloads the release asset and replaces the current binary.
 func SelfUpdate(ctx context.Context, result *CheckResult, binaryPath string) error {

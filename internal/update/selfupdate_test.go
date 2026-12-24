@@ -598,3 +598,366 @@ func TestSelfUpdate_FollowsSymlink(t *testing.T) {
 		t.Errorf("real target content = %q, want %q", got, newContent)
 	}
 }
+
+func TestReplaceBinary_CodesignFailure_KeepsOldBinary(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("codesign only runs on darwin")
+	}
+
+	orig := codesignPath
+	codesignPath = "/usr/bin/false"
+	t.Cleanup(func() { codesignPath = orig })
+
+	dir := t.TempDir()
+	oldBin := filepath.Join(dir, "gtrace")
+	oldContent := []byte("old-binary-before-codesign-fail")
+	if err := os.WriteFile(oldBin, oldContent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newBin := filepath.Join(t.TempDir(), "gtrace-new")
+	if err := os.WriteFile(newBin, []byte("new-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := replaceBinary(oldBin, newBin); err == nil {
+		t.Fatal("expected error when codesign fails, got nil")
+	}
+
+	got, err := os.ReadFile(oldBin)
+	if err != nil {
+		t.Fatalf("old binary missing after codesign failure: %v", err)
+	}
+	if !bytes.Equal(got, oldContent) {
+		t.Errorf("old binary modified: got %q, want %q", got, oldContent)
+	}
+
+	leftovers, err := filepath.Glob(filepath.Join(dir, ".gtrace-update-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("leftover temp files found: %v", leftovers)
+	}
+}
+
+func TestReplaceBinary_ReadOnlyOldBinary(t *testing.T) {
+	dir := t.TempDir()
+	oldBin := filepath.Join(dir, "gtrace")
+	if err := os.WriteFile(oldBin, []byte("old-ro-binary"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	newBin := filepath.Join(t.TempDir(), "gtrace-new")
+	want := []byte("new-ro-binary")
+	if err := os.WriteFile(newBin, want, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := replaceBinary(oldBin, newBin); err != nil {
+		t.Fatalf("replaceBinary on 0o555 binary: %v", err)
+	}
+
+	got, err := os.ReadFile(oldBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	info, err := os.Stat(oldBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o555 {
+		t.Errorf("mode = %#o, want %#o", info.Mode().Perm(), os.FileMode(0o555))
+	}
+}
+
+func TestDownloadAsset_ExceedsMaxSize(t *testing.T) {
+	origMax := maxUpdateBytes
+	maxUpdateBytes = 10
+	t.Cleanup(func() { maxUpdateBytes = origMax })
+
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(bytes.Repeat([]byte("a"), 11))
+	}))
+	defer srv.Close()
+
+	path, err := downloadAsset(context.Background(), srv.URL)
+	if err == nil {
+		os.Remove(path)
+		t.Fatal("expected error when download exceeds maxUpdateBytes, got nil")
+	}
+
+	leftovers, err := filepath.Glob(filepath.Join(tmpDir, "gtrace-update-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("leftover temp files found: %v", leftovers)
+	}
+}
+
+func TestExtractFromTarGz_ExceedsMaxSize(t *testing.T) {
+	origMax := maxUpdateBytes
+	maxUpdateBytes = 10
+	t.Cleanup(func() { maxUpdateBytes = origMax })
+
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	archive := createTarGz(t, map[string][]byte{"gtrace": bytes.Repeat([]byte("a"), 11)})
+	archivePath := filepath.Join(t.TempDir(), "big.tar.gz")
+	if err := os.WriteFile(archivePath, archive, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binPath, err := extractFromTarGz(archivePath)
+	if err == nil {
+		os.Remove(binPath)
+		t.Fatal("expected error when tar.gz binary exceeds maxUpdateBytes, got nil")
+	}
+
+	leftovers, err := filepath.Glob(filepath.Join(tmpDir, "gtrace-bin-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("leftover temp files found: %v", leftovers)
+	}
+}
+
+func TestExtractFromZip_ExceedsMaxSize(t *testing.T) {
+	origMax := maxUpdateBytes
+	maxUpdateBytes = 10
+	t.Cleanup(func() { maxUpdateBytes = origMax })
+
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	archive := createZip(t, map[string][]byte{"gtrace": bytes.Repeat([]byte("a"), 11)})
+	archivePath := filepath.Join(t.TempDir(), "big.zip")
+	if err := os.WriteFile(archivePath, archive, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binPath, err := extractFromZip(archivePath)
+	if err == nil {
+		os.Remove(binPath)
+		t.Fatal("expected error when zip binary exceeds maxUpdateBytes, got nil")
+	}
+
+	leftovers, err := filepath.Glob(filepath.Join(tmpDir, "gtrace-bin-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("leftover temp files found: %v", leftovers)
+	}
+}
+
+func TestExtractTarGz_SkipsSymlinkEntry(t *testing.T) {
+	t.Run("symlink then regular file", func(t *testing.T) {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "gtrace",
+			Linkname: "/etc/passwd",
+			Mode:     0o777,
+			Typeflag: tar.TypeSymlink,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := []byte("regular-tar-binary")
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "gtrace/gtrace",
+			Mode:     0o755,
+			Size:     int64(len(want)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(want); err != nil {
+			t.Fatal(err)
+		}
+		tw.Close()
+		gw.Close()
+
+		archivePath := filepath.Join(t.TempDir(), "symlink.tar.gz")
+		if err := os.WriteFile(archivePath, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		binPath, err := extractFromTarGz(archivePath)
+		if err != nil {
+			t.Fatalf("extractFromTarGz: %v", err)
+		}
+		defer os.Remove(binPath)
+
+		got, err := os.ReadFile(binPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("symlink only returns not found", func(t *testing.T) {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "gtrace",
+			Linkname: "/etc/passwd",
+			Mode:     0o777,
+			Typeflag: tar.TypeSymlink,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tw.Close()
+		gw.Close()
+
+		archivePath := filepath.Join(t.TempDir(), "symlink-only.tar.gz")
+		if err := os.WriteFile(archivePath, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		binPath, err := extractFromTarGz(archivePath)
+		if err == nil {
+			os.Remove(binPath)
+			t.Fatal("expected error when archive contains only a symlink, got nil")
+		}
+	})
+}
+
+func TestExtractZip_SkipsSymlinkEntry(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	symHdr := &zip.FileHeader{Name: "gtrace"}
+	symHdr.SetMode(os.ModeSymlink | 0o777)
+	sw, err := zw.CreateHeader(symHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sw.Write([]byte("/etc/passwd")); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("regular-zip-binary")
+	fw, err := zw.Create("gtrace/gtrace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	zw.Close()
+
+	archivePath := filepath.Join(t.TempDir(), "symlink.zip")
+	if err := os.WriteFile(archivePath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binPath, err := extractFromZip(archivePath)
+	if err != nil {
+		t.Fatalf("extractFromZip: %v", err)
+	}
+	defer os.Remove(binPath)
+
+	got, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestExtractBinary_Zip_MissingBinary(t *testing.T) {
+	archive := createZip(t, map[string][]byte{"README.md": []byte("readme")})
+	archivePath := filepath.Join(t.TempDir(), "no-bin.zip")
+	if err := os.WriteFile(archivePath, archive, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := extractBinary(archivePath, "no-bin.zip"); err == nil {
+		t.Fatal("expected error when binary not found in zip archive")
+	}
+}
+
+func TestSelfUpdate_ErrorPaths(t *testing.T) {
+	t.Run("nil result", func(t *testing.T) {
+		if err := SelfUpdate(context.Background(), nil, "/nonexistent"); err == nil {
+			t.Fatal("expected error for nil result")
+		}
+	})
+
+	t.Run("missing binary path", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing")
+		res := &CheckResult{AssetURL: "http://127.0.0.1:1/a.tar.gz"}
+		if err := SelfUpdate(context.Background(), res, missing); err == nil {
+			t.Fatal("expected error for missing binary path")
+		}
+	})
+
+	t.Run("download error", func(t *testing.T) {
+		bin := filepath.Join(t.TempDir(), "gtrace")
+		if err := os.WriteFile(bin, []byte("old"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		res := &CheckResult{AssetURL: srv.URL, AssetName: "gtrace.tar.gz"}
+		if err := SelfUpdate(context.Background(), res, bin); err == nil {
+			t.Fatal("expected error on download failure")
+		}
+	})
+
+	t.Run("corrupt archive after valid digest", func(t *testing.T) {
+		bin := filepath.Join(t.TempDir(), "gtrace")
+		if err := os.WriteFile(bin, []byte("old"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bad := []byte("not-a-gzip-archive")
+		sum := sha256.Sum256(bad)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write(bad)
+		}))
+		defer srv.Close()
+
+		res := &CheckResult{
+			AssetURL:    srv.URL,
+			AssetName:   "gtrace.tar.gz",
+			AssetDigest: fmt.Sprintf("sha256:%x", sum),
+		}
+		if err := SelfUpdate(context.Background(), res, bin); err == nil {
+			t.Fatal("expected error for corrupt archive")
+		}
+	})
+}
+
+func TestVerifyDigest_MissingFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.tar.gz")
+	if err := verifyDigest(missing, "sha256:"+strings.Repeat("ab", sha256.Size)); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+}
+
+func TestReplaceBinary_MissingNewBinary(t *testing.T) {
+	dir := t.TempDir()
+	oldBin := filepath.Join(dir, "gtrace")
+	if err := os.WriteFile(oldBin, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "does-not-exist")
+	if err := replaceBinary(oldBin, missing); err == nil {
+		t.Fatal("expected error when new binary does not exist")
+	}
+}

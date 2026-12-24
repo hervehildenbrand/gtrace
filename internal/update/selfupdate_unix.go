@@ -42,22 +42,28 @@ func replaceBinary(oldPath, newPath string) error {
 		return fmt.Errorf("copy binary: %w", err)
 	}
 
-	if err := tmpFile.Chmod(mode); err != nil {
-		tmpFile.Close()
-		return fmt.Errorf("chmod temp binary: %w", err)
-	}
-
-	if err := tmpFile.Sync(); err != nil {
-		tmpFile.Close()
-		return fmt.Errorf("sync temp binary: %w", err)
-	}
-
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("close temp binary: %w", err)
 	}
 
 	if err := codesignIfMacOS(tmpPath); err != nil {
 		return fmt.Errorf("codesign failed: %w", err)
+	}
+
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		return fmt.Errorf("chmod temp binary: %w", err)
+	}
+
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		return fmt.Errorf("open temp binary for sync: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("sync temp binary: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close synced temp binary: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, oldPath); err != nil {
