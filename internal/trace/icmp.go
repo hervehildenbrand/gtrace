@@ -319,14 +319,7 @@ func (t *ICMPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, flowID, 
 			if body, ok := rm.Body.(*icmp.TimeExceeded); ok {
 				if matchEcho(body.Data, t.id, seq) {
 					// Extract ICMP extensions (MPLS + Interface Info)
-					var mplsLabels []hop.MPLSLabel
-					var ifInfo *hop.InterfaceInfo
-					if n > 8 {
-						if ext := ExtractICMPExtensionsFromData(reply[8:n]); ext != nil {
-							mplsLabels = ext.MPLS
-							ifInfo = ext.InterfaceInfo
-						}
-					}
+					mplsLabels, ifInfo := convertExtensions(body.Extensions)
 					ipid := ExtractIPID(body.Data)
 					origTTL := ExtractOriginalTTL(body.Data)
 					var transportInfo *hop.TransportInfo
@@ -361,13 +354,14 @@ func (t *ICMPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, flowID, 
 							mtu = 0
 						}
 					}
+					mplsLabels, ifInfo := convertExtensions(body.Extensions)
 					ipid := ExtractIPID(body.Data)
 					origTTL := ExtractOriginalTTL(body.Data)
 					var transportInfo *hop.TransportInfo
 					if t.config.Decode {
 						transportInfo = ExtractTransportInfo(body.Data, ipHdrSize, string(t.config.Protocol))
 					}
-					return &probeResult{IP: peerIP, RTT: rtt, ResponseTTL: responseTTL, MTU: mtu, IPID: ipid, ICMPType: 3, ICMPCode: rm.Code, OriginalTTL: origTTL, TransportInfo: transportInfo}, nil
+					return &probeResult{IP: peerIP, RTT: rtt, MPLS: mplsLabels, ResponseTTL: responseTTL, MTU: mtu, IPID: ipid, ICMPType: 3, ICMPCode: rm.Code, OriginalTTL: origTTL, InterfaceInfo: ifInfo, TransportInfo: transportInfo}, nil
 				}
 			}
 		}
