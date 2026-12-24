@@ -19,6 +19,7 @@ type githubRelease struct {
 type githubAsset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
+	Digest             string `json:"digest,omitempty"`
 }
 
 func newTestServer(t *testing.T, release githubRelease) *httptest.Server {
@@ -58,6 +59,32 @@ func TestChecker_NewVersionAvailable(t *testing.T) {
 	}
 	if result.AssetURL == "" {
 		t.Error("expected AssetURL to be set")
+	}
+}
+
+func TestChecker_ReadsAssetDigest(t *testing.T) {
+	assetName := getAssetName("0.6.0")
+	wantDigest := "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	srv := newTestServer(t, githubRelease{
+		TagName: "v0.6.0",
+		HTMLURL: "https://github.com/hervehildenbrand/gtrace/releases/tag/v0.6.0",
+		Assets: []githubAsset{
+			{
+				Name:               assetName,
+				BrowserDownloadURL: "https://example.com/" + assetName,
+				Digest:             wantDigest,
+			},
+		},
+	})
+	defer srv.Close()
+
+	c := &Checker{baseURL: srv.URL, httpClient: srv.Client()}
+	result := c.Check(context.Background(), "0.5.0")
+	if result == nil {
+		t.Fatal("expected non-nil result")
+	}
+	if result.AssetDigest != wantDigest {
+		t.Errorf("AssetDigest = %q, want %q", result.AssetDigest, wantDigest)
 	}
 }
 

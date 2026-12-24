@@ -7,53 +7,76 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 )
 
+var codesignPath = "/usr/bin/codesign"
+
 func replaceBinary(oldPath, newPath string) error {
-	// Try atomic rename first (same filesystem).
-	if err := os.Rename(newPath, oldPath); err == nil {
-		codesignIfMacOS(oldPath)
-		return nil
+	mode := os.FileMode(0o755)
+	if info, err := os.Stat(oldPath); err == nil {
+		mode = info.Mode().Perm()
 	}
 
-	// Fallback: copy across filesystems.
-	// Remove the old binary first to avoid "text file busy" (ETXTBSY)
-	// on Linux when the binary is currently executing. Unlinking a
-	// running binary is safe — the kernel keeps the inode until the
-	// process exits.
 	src, err := os.Open(newPath)
 	if err != nil {
 		return fmt.Errorf("open new binary: %w", err)
 	}
 	defer src.Close()
 
-	if err := os.Remove(oldPath); err != nil {
-		return fmt.Errorf("remove old binary: %w", err)
-	}
-
-	dst, err := os.OpenFile(oldPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	tmpFile, err := os.CreateTemp(filepath.Dir(oldPath), ".gtrace-update-*")
 	if err != nil {
-		return fmt.Errorf("create new binary: %w", err)
+		return fmt.Errorf("create temp binary: %w", err)
 	}
-	defer dst.Close()
+	tmpPath := tmpFile.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			os.Remove(tmpPath)
+		}
+	}()
 
-	if _, err := io.Copy(dst, src); err != nil {
+	if _, err := io.Copy(tmpFile, src); err != nil {
+		tmpFile.Close()
 		return fmt.Errorf("copy binary: %w", err)
 	}
 
-	codesignIfMacOS(oldPath)
+	if err := tmpFile.Chmod(mode); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("chmod temp binary: %w", err)
+	}
+
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("sync temp binary: %w", err)
+	}
+
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp binary: %w", err)
+	}
+
+	if err := codesignIfMacOS(tmpPath); err != nil {
+		return fmt.Errorf("codesign failed: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, oldPath); err != nil {
+		return fmt.Errorf("rename binary: %w", err)
+	}
+
+	keep = true
 	return nil
 }
 
 // codesignIfMacOS ad-hoc signs the binary on macOS.
 // Goreleaser builds on Linux produce unsigned binaries that macOS
 // will kill when run with elevated privileges (sudo).
-func codesignIfMacOS(path string) {
+func codesignIfMacOS(path string) error {
 	if runtime.GOOS != "darwin" {
-		return
+		return nil
 	}
-	// Best-effort: if codesign fails, the binary may still work
-	// for non-privileged use cases.
-	_ = exec.Command("codesign", "--force", "--sign", "-", path).Run()
+	if out, err := exec.Command(codesignPath, "--force", "--sign", "-", path).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w (%s)", codesignPath, err, string(out))
+	}
+	return nil
 }

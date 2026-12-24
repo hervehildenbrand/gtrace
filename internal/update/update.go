@@ -19,6 +19,7 @@ type CheckResult struct {
 	ReleaseURL      string
 	AssetURL        string
 	AssetName       string
+	AssetDigest     string
 }
 
 // Checker queries GitHub for the latest release.
@@ -71,6 +72,7 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) *CheckResult
 		Assets  []struct {
 			Name               string `json:"name"`
 			BrowserDownloadURL string `json:"browser_download_url"`
+			Digest             string `json:"digest"`
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
@@ -98,6 +100,7 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) *CheckResult
 	for _, a := range release.Assets {
 		if a.Name == assetName {
 			result.AssetURL = a.BrowserDownloadURL
+			result.AssetDigest = a.Digest
 			break
 		}
 	}
