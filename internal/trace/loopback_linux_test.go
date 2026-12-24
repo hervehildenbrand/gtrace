@@ -115,3 +115,31 @@ func TestLoopback_ConcurrentTraces_NoCrossTalk(t *testing.T) {
 		})
 	}
 }
+
+func TestLoopback_TCPNoRoute_NotReached(t *testing.T) {
+	// Skip when raw ICMP sockets are unavailable (e.g. unprivileged runner).
+	pc, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			t.Skipf("raw ICMP socket not permitted: %v", err)
+		}
+		t.Fatalf("failed to probe raw ICMP socket: %v", err)
+	}
+	pc.Close()
+
+	cfg := DefaultConfig()
+	cfg.Protocol = ProtocolTCP
+	cfg.Port = 80
+	cfg.MaxHops = 1
+	cfg.PacketsPerHop = 1
+	cfg.Timeout = 200 * time.Millisecond
+
+	tracer := NewTCPTracer(cfg)
+	res, err := tracer.Trace(context.Background(), net.ParseIP("192.0.2.1"), nil)
+	if err != nil {
+		t.Logf("Trace returned error (acceptable for unreachable target): %v", err)
+	}
+	if res != nil && res.ReachedTarget {
+		t.Fatalf("expected not reached, got ReachedTarget=true")
+	}
+}
