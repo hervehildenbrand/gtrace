@@ -1,8 +1,6 @@
 package main
 
 import (
-	"fmt"
-
 	"github.com/hervehildenbrand/gtrace/internal/trace"
 	"github.com/spf13/cobra"
 )
@@ -22,8 +20,8 @@ including PMTUD black holes (hops that silently drop oversized packets).
 Equivalent to: gtrace <target> --mtu --simple`,
 		Args: cobra.ExactArgs(1),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
-			if cfg.Protocol == "tcp" || !validProtocols[cfg.Protocol] {
-				return fmt.Errorf("invalid protocol %q: mtu discovery supports icmp or udp", cfg.Protocol)
+			if err := validateTraceConfig(&cfg); err != nil {
+				return err
 			}
 			if cfg.DryRun {
 				return nil

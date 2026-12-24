@@ -39,6 +39,19 @@ func TestUDPTracer_GetPort_ReturnsSequentialPorts(t *testing.T) {
 	}
 }
 
+func TestUDPPort_Wraps(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Port = 65535
+	tracer := NewUDPTracer(cfg)
+
+	if got := tracer.getPort(1); got != 65535 {
+		t.Errorf("getPort(1) = %d, want 65535", got)
+	}
+	if got := tracer.getPort(2); got != 1 {
+		t.Errorf("getPort(2) = %d, want 1", got)
+	}
+}
+
 func TestUDPTracer_BuildPayload_CreatesValidPayload(t *testing.T) {
 	cfg := DefaultConfig()
 	tracer := NewUDPTracer(cfg)

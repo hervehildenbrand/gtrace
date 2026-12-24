@@ -42,3 +42,34 @@ func TestMTUCommand_RejectsTCP(t *testing.T) {
 		t.Errorf("error = %v, want protocol rejection mentioning icmp or udp", err)
 	}
 }
+
+func TestMTUCommand_ValidatesTraceConfigInDryRun(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"max-hops 0", []string{"example.com", "--max-hops", "0", "--dry-run"}, "max hops"},
+		{"max-hops 256", []string{"example.com", "--max-hops", "256", "--dry-run"}, "max hops"},
+		{"invalid timeout", []string{"example.com", "--timeout", "bad", "--dry-run"}, "timeout"},
+		{"invalid protocol", []string{"example.com", "--protocol", "sctp", "--dry-run"}, "protocol"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewMTUCmd()
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(tt.args)
+
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected error for %v, got nil", tt.args)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %v, want substring %q", err, tt.want)
+			}
+		})
+	}
+}

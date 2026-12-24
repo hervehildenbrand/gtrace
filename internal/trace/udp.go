@@ -49,11 +49,10 @@ func (t *UDPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 	}
 
 	probeNum := 0
+	sentAny := false
 	for ttl := 1; ttl <= t.config.MaxHops; ttl++ {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return result, ctx.Err()
-		default:
 		}
 
 		h := hop.NewHop(ttl)
@@ -67,17 +66,37 @@ func (t *UDPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 		if mtuState != nil {
 			// Active MTU discovery drives its own probe loop for this TTL.
 			mtuState.NextTTL()
-			d, pr := runMTUDiscovery(mtuState, func(size int) (MTUProbeEvent, *probeResult) {
+			probeCtx, cancelProbe := context.WithCancel(ctx)
+			var localErr error
+			d, pr := runMTUDiscovery(probeCtx, mtuState, func(size int) (MTUProbeEvent, *probeResult) {
 				probeNum++
 				pr, err := t.sendProbe(icmpConn, target, ttl, probeNum, size)
+				if err != nil && isLocalSendError(err) {
+					if !sentAny {
+						localErr = err
+						cancelProbe()
+					}
+					return MTUProbeEvent{Type: MTUEventTimeout}, nil
+				}
+				sentAny = true
 				return classifyMTUProbe(pr, err), pr
 			})
+			cancelProbe()
+			if localErr != nil {
+				return result, localErr
+			}
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
 			if recordMTUOutcome(h, d, pr, target) {
 				reached = true
 			}
 		}
 
 		for i := 0; mtuState == nil && i < probeCount; i++ {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
 			probeNum++
 			flowID := 0
 			if t.config.ECMPFlows > 0 {
@@ -85,13 +104,18 @@ func (t *UDPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 			}
 			pr, err := t.sendProbe(icmpConn, target, ttl, probeNum, 0)
 			if err != nil {
-				if isTimeout(err) {
+				if isLocalSendError(err) {
+					if !sentAny {
+						return result, err
+					}
 					h.AddTimeout()
-				} else {
-					h.AddTimeout()
+					continue
 				}
+				sentAny = true
+				h.AddTimeout()
 				continue
 			}
+			sentAny = true
 
 			// Set MTU if discovered (may come from EMSGSIZE with nil IP)
 			if pr.MTU > 0 && h.MTU == 0 {
@@ -149,6 +173,10 @@ func (t *UDPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 			result.ReachedTarget = true
 			break
 		}
+	}
+
+	if !result.ReachedTarget && ctx.Err() != nil {
+		return result, ctx.Err()
 	}
 
 	if mtuState != nil && result.ReachedTarget {
@@ -332,7 +360,11 @@ func (t *UDPTracer) getPort(seq int) int {
 	if t.config.ECMPFlows > 0 {
 		return int(GenerateFlowID(seq))
 	}
-	return t.config.Port + seq - 1
+	offset := (t.config.Port - 1 + (seq - 1)) % 65535
+	if offset < 0 {
+		offset += 65535
+	}
+	return offset + 1
 }
 
 // buildPayload creates the UDP payload. mtuSize > 0 pads so the packet's

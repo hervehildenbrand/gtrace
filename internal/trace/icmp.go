@@ -2,7 +2,6 @@ package trace
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -61,11 +60,10 @@ func (t *ICMPTracer) Trace(ctx context.Context, target net.IP, callback HopCallb
 		mtuState = newMTUStateForTarget(target)
 	}
 
+	sentAny := false
 	for ttl := 1; ttl <= t.config.MaxHops; ttl++ {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return result, ctx.Err()
-		default:
 		}
 
 		h := hop.NewHop(ttl)
@@ -80,17 +78,37 @@ func (t *ICMPTracer) Trace(ctx context.Context, target net.IP, callback HopCallb
 		if mtuState != nil {
 			// Active MTU discovery drives its own probe loop for this TTL.
 			mtuState.NextTTL()
-			d, pr := runMTUDiscovery(mtuState, func(size int) (MTUProbeEvent, *probeResult) {
+			probeCtx, cancelProbe := context.WithCancel(ctx)
+			var localErr error
+			d, pr := runMTUDiscovery(probeCtx, mtuState, func(size int) (MTUProbeEvent, *probeResult) {
 				seq := int(t.seq.Add(1))
 				pr, err := t.sendProbe(conn, target, ttl, seq, 0, size)
+				if err != nil && isLocalSendError(err) {
+					if !sentAny {
+						localErr = err
+						cancelProbe()
+					}
+					return MTUProbeEvent{Type: MTUEventTimeout}, nil
+				}
+				sentAny = true
 				return classifyMTUProbe(pr, err), pr
 			})
+			cancelProbe()
+			if localErr != nil {
+				return result, localErr
+			}
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
 			if recordMTUOutcome(h, d, pr, target) {
 				reached = true
 			}
 		}
 
 		for i := 0; mtuState == nil && i < probeCount; i++ {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
 			flowID := 0
 			if t.config.ECMPFlows > 0 {
 				flowID = i + 1
@@ -98,14 +116,18 @@ func (t *ICMPTracer) Trace(ctx context.Context, target net.IP, callback HopCallb
 			seq := int(t.seq.Add(1))
 			pr, err := t.sendProbe(conn, target, ttl, seq, flowID, 0)
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {
+				if isLocalSendError(err) {
+					if !sentAny {
+						return result, err
+					}
 					h.AddTimeout()
-				} else {
-					// Other errors - still record as timeout for display
-					h.AddTimeout()
+					continue
 				}
+				sentAny = true
+				h.AddTimeout()
 				continue
 			}
+			sentAny = true
 
 			probe := hop.Probe{IP: pr.IP, RTT: pr.RTT, ResponseTTL: pr.ResponseTTL, IPID: pr.IPID, ICMPType: pr.ICMPType, ICMPCode: pr.ICMPCode, OriginalTTL: pr.OriginalTTL, FlowID: flowID, TransportInfo: pr.TransportInfo}
 			h.Probes = append(h.Probes, probe)
@@ -159,6 +181,10 @@ func (t *ICMPTracer) Trace(ctx context.Context, target net.IP, callback HopCallb
 			result.ReachedTarget = true
 			break
 		}
+	}
+
+	if !result.ReachedTarget && ctx.Err() != nil {
+		return result, ctx.Err()
 	}
 
 	if mtuState != nil && result.ReachedTarget {

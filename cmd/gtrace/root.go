@@ -179,6 +179,11 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 				return fmt.Errorf("--probe-size must be >= 1")
 			}
 
+			// Validate trace config bounds and combinations (including --dry-run)
+			if err := validateTraceConfig(&cfg); err != nil {
+				return err
+			}
+
 			// Check privileges early for local traces
 			// Skip for: --from only (GlobalPing API), --dry-run, --compare (checked at runtime)
 			needsLocalTrace := (cfg.From == "" || cfg.Compare) && !cfg.NoLocal
@@ -287,6 +292,26 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 	cmd.Flags().BoolVarP(&cfg.Decode, "decode", "D", false, "Decode transport headers from ICMP error bodies")
 
 	return cmd
+}
+
+func validateTraceConfig(cfg *Config) error {
+	timeout, err := time.ParseDuration(cfg.Timeout)
+	if err != nil {
+		return fmt.Errorf("invalid timeout: %w", err)
+	}
+	traceCfg := &trace.Config{
+		Protocol:      trace.Protocol(cfg.Protocol),
+		MaxHops:       cfg.MaxHops,
+		PacketsPerHop: cfg.Packets,
+		Timeout:       timeout,
+		Port:          cfg.Port,
+		DetectNAT:     cfg.DetectNAT,
+		ECMPFlows:     cfg.ECMPFlows,
+		DiscoverMTU:   cfg.DiscoverMTU,
+		ProbeSize:     cfg.ProbeSize,
+		Decode:        cfg.Decode,
+	}
+	return traceCfg.Validate()
 }
 
 // newGlobalPingClient creates a GlobalPing client with retry notification.

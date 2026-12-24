@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"context"
 	"net"
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
@@ -243,13 +244,19 @@ func classifyMTUProbe(pr *probeResult, err error) MTUProbeEvent {
 // probe of the given total IP-layer size and returns the outcome. The
 // returned probeResult is the last hop reply (nil if the hop never replied),
 // so callers record the hop's identity rather than a frag-needed reporter's.
-func runMTUDiscovery(state *MTUProbeState, send func(size int) (MTUProbeEvent, *probeResult)) (MTUProbeDecision, *probeResult) {
+func runMTUDiscovery(ctx context.Context, state *MTUProbeState, send func(size int) (MTUProbeEvent, *probeResult)) (MTUProbeDecision, *probeResult) {
 	size := state.Candidate
 	var lastReply *probeResult
 	for {
+		if ctx.Err() != nil {
+			return MTUProbeDecision{Action: MTUActionDone}, lastReply
+		}
 		ev, pr := send(size)
 		if ev.Type == MTUEventHopReply && pr != nil {
 			lastReply = pr
+		}
+		if ctx.Err() != nil {
+			return MTUProbeDecision{Action: MTUActionDone}, lastReply
 		}
 		d := state.Next(ev)
 		if d.Action == MTUActionDone {

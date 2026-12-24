@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"context"
 	"net"
 	"syscall"
 	"testing"
@@ -216,7 +217,7 @@ func TestRunMTUDiscovery_ReturnsVerdictAndLastHopReply(t *testing.T) {
 		}
 		return MTUProbeEvent{Type: MTUEventHopReply}, &probeResult{IP: hopIP, ICMPType: 11}
 	}
-	d, pr := runMTUDiscovery(s, send)
+	d, pr := runMTUDiscovery(context.Background(), s, send)
 	if d.MTU != 1400 {
 		t.Errorf("MTU = %d, want 1400", d.MTU)
 	}
@@ -230,9 +231,27 @@ func TestRunMTUDiscovery_AllTimeouts_NilProbeResult(t *testing.T) {
 	send := func(size int) (MTUProbeEvent, *probeResult) {
 		return MTUProbeEvent{Type: MTUEventTimeout}, nil
 	}
-	d, pr := runMTUDiscovery(s, send)
+	d, pr := runMTUDiscovery(context.Background(), s, send)
 	if d.MTU != 0 || pr != nil {
 		t.Errorf("got (MTU:%d, pr:%v), want (0, nil)", d.MTU, pr)
+	}
+}
+
+func TestRunMTUDiscovery_CancelStops(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := NewMTUProbeState(1500, MinMTU)
+	calls := 0
+	send := func(size int) (MTUProbeEvent, *probeResult) {
+		calls++
+		cancel()
+		return MTUProbeEvent{Type: MTUEventTimeout}, nil
+	}
+	d, _ := runMTUDiscovery(ctx, s, send)
+	if d.Action != MTUActionDone {
+		t.Errorf("Action = %v, want MTUActionDone", d.Action)
+	}
+	if calls != 1 {
+		t.Errorf("send called %d times, want 1", calls)
 	}
 }
 

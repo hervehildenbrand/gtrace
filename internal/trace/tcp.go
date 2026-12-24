@@ -49,26 +49,33 @@ func (t *TCPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 	}
 	defer icmpConn.Close()
 
+	sentAny := false
 	for ttl := 1; ttl <= t.config.MaxHops; ttl++ {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return result, ctx.Err()
-		default:
 		}
 
 		h := hop.NewHop(ttl)
 		reached := false
 
 		for i := 0; i < t.config.PacketsPerHop; i++ {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
 			pr, err := t.sendProbe(icmpConn, target, ttl, i)
 			if err != nil {
-				if isTimeout(err) {
+				if isLocalSendError(err) {
+					if !sentAny {
+						return result, err
+					}
 					h.AddTimeout()
-				} else {
-					h.AddTimeout()
+					continue
 				}
+				sentAny = true
+				h.AddTimeout()
 				continue
 			}
+			sentAny = true
 
 			probe := hop.Probe{IP: pr.IP, RTT: pr.RTT, ResponseTTL: pr.ResponseTTL, IPID: pr.IPID, ICMPType: pr.ICMPType, ICMPCode: pr.ICMPCode, OriginalTTL: pr.OriginalTTL, TransportInfo: pr.TransportInfo}
 			h.Probes = append(h.Probes, probe)
@@ -120,6 +127,10 @@ func (t *TCPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 			result.ReachedTarget = true
 			break
 		}
+	}
+
+	if !result.ReachedTarget && ctx.Err() != nil {
+		return result, ctx.Err()
 	}
 
 	result.EndTime = time.Now()

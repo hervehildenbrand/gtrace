@@ -143,3 +143,43 @@ func TestLoopback_TCPNoRoute_NotReached(t *testing.T) {
 		t.Fatalf("expected not reached, got ReachedTarget=true")
 	}
 }
+
+func TestLoopback_NoRoute_ReturnsError(t *testing.T) {
+	// Skip when raw ICMP sockets are unavailable (e.g. unprivileged runner).
+	pc, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			t.Skipf("raw ICMP socket not permitted: %v", err)
+		}
+		t.Fatalf("failed to probe raw ICMP socket: %v", err)
+	}
+	pc.Close()
+
+	cases := []struct {
+		name      string
+		protocol  Protocol
+		newTracer func(*Config) Tracer
+	}{
+		{"icmp", ProtocolICMP, func(cfg *Config) Tracer { return NewICMPTracer(cfg) }},
+		{"udp", ProtocolUDP, func(cfg *Config) Tracer { return NewUDPTracer(cfg) }},
+	}
+
+	target := net.ParseIP("192.0.2.1")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Protocol = tc.protocol
+			cfg.MaxHops = 1
+			cfg.PacketsPerHop = 1
+			cfg.Timeout = 200 * time.Millisecond
+
+			res, err := tc.newTracer(cfg).Trace(context.Background(), target, nil)
+			if err == nil {
+				t.Fatalf("%s: expected error for unreachable target %s, got nil", tc.name, target)
+			}
+			if res != nil && len(res.Hops) != 0 {
+				t.Errorf("%s: got %d hops, want 0", tc.name, len(res.Hops))
+			}
+		})
+	}
+}
