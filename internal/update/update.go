@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
-	"time"
 )
 
 const defaultBaseURL = "https://api.github.com/repos/hervehildenbrand/gtrace/releases/latest"
@@ -29,12 +28,11 @@ type Checker struct {
 }
 
 // NewChecker returns a Checker configured for the gtrace repository.
+// Request deadlines are governed by the caller's context.
 func NewChecker() *Checker {
 	return &Checker{
-		baseURL: defaultBaseURL,
-		httpClient: &http.Client{
-			Timeout: 3 * time.Second,
-		},
+		baseURL:    defaultBaseURL,
+		httpClient: &http.Client{},
 	}
 }
 

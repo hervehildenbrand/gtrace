@@ -3,11 +3,13 @@ package update
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // githubRelease mirrors the subset of the GitHub API response we parse.
@@ -221,6 +223,33 @@ func TestChecker_InvalidTag_ReturnsError(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatal("expected error on invalid tag, got nil")
+	}
+}
+
+func TestNewChecker_UsesContextDeadline(t *testing.T) {
+	c := NewChecker()
+	if c.httpClient == nil {
+		t.Fatal("expected non-nil httpClient")
+	}
+	if c.httpClient.Timeout != 0 {
+		t.Errorf("NewChecker().httpClient.Timeout = %v, want 0 so caller context governs deadline", c.httpClient.Timeout)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c.baseURL = srv.URL
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	result, err := c.Check(ctx, "0.5.0")
+	if result != nil {
+		t.Errorf("expected nil result on context timeout, got %+v", result)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want context.DeadlineExceeded", err)
 	}
 }
 
