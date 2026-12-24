@@ -1308,11 +1308,19 @@ func runMonitor(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 }
 
 func startUpdateCheck(version string) <-chan *update.CheckResult {
+	if version == "dev" || version == "" {
+		return nil
+	}
 	ch := make(chan *update.CheckResult, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		ch <- update.NewChecker().Check(ctx, version)
+		res, err := update.NewChecker().Check(ctx, version)
+		if err != nil {
+			ch <- nil
+			return
+		}
+		ch <- res
 	}()
 	return ch
 }

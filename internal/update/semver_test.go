@@ -21,6 +21,10 @@ func TestParseVersion(t *testing.T) {
 		{"v1.2.3.4", Version{}, true},
 		{"vx.y.z", Version{}, true},
 		{"v1.2.abc", Version{}, true},
+		{"-1.2.3", Version{}, true},
+		{"v-1.2.3", Version{}, true},
+		{"v1.-2.3", Version{}, true},
+		{"v1.2.-3", Version{}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {

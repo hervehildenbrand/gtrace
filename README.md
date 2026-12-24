@@ -50,7 +50,7 @@ Advanced network path analysis tool combining local traceroute with GlobalPing's
 
 Download the latest release for your platform from the [Releases page](https://github.com/hervehildenbrand/gtrace/releases).
 
-Available for Linux and macOS (amd64 and arm64).
+Available for Linux and macOS 13 or later (amd64 and arm64; built with Go 1.27.5).
 
 ```bash
 # Linux amd64
@@ -192,6 +192,8 @@ gtrace checks for new versions on startup and displays a notification after the 
 gtrace upgrade          # Interactive prompt
 gtrace upgrade --force  # Non-interactive
 ```
+
+`gtrace upgrade` verifies the release asset's SHA-256 digest before installing. On Linux, it prints the `sudo setcap` command if file capabilities were reset during the upgrade.
 
 | Environment Variable | Description |
 |---------------------|-------------|
@@ -398,7 +400,8 @@ gtrace/
 
 ## Requirements
 
-- Go 1.24+
+- Go 1.24+ (to build from source)
+- macOS 13 or later (for precompiled macOS binaries)
 - Root/sudo privileges for raw socket access
 - Optional: MaxMind GeoIP databases for offline geolocation
 
