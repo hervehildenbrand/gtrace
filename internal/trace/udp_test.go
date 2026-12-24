@@ -165,3 +165,60 @@ func TestRaiseSocketBuffers(t *testing.T) {
 		t.Errorf("raiseSocketBuffers(udp4, 65536) = %v, want nil", err)
 	}
 }
+
+func TestUDPFlow_StablePorts(t *testing.T) {
+	tr := NewUDPTracer(&Config{ECMPFlows: 2, Port: 33434})
+	target := net.ParseIP("127.0.0.1")
+
+	srcByFlow := make(map[int]int)
+	dstByFlow := make(map[int]int)
+	seq := 0
+
+	for run := 1; run <= 2; run++ {
+		for ttl := 1; ttl <= 5; ttl++ {
+			for flowID := 1; flowID <= 2; flowID++ {
+				seq++
+				dstPort := tr.probePort(seq, flowID)
+				fd, err := tr.openUDPSocket(target, flowID)
+				if err != nil {
+					t.Fatalf("run=%d ttl=%d flow=%d openUDPSocket: %v", run, ttl, flowID, err)
+				}
+				if err := setSocketTTL(fd, ProtocolLevel(target), TTLSocketOption(target), ttl); err != nil {
+					closeSocket(fd)
+					t.Fatalf("run=%d ttl=%d flow=%d setSocketTTL: %v", run, ttl, flowID, err)
+				}
+				if err := sendToSocket(fd, []byte("probe"), 0, buildSockaddr(target, dstPort)); err != nil {
+					closeSocket(fd)
+					t.Fatalf("run=%d ttl=%d flow=%d sendToSocket: %v", run, ttl, flowID, err)
+				}
+				srcPort, err := localPort(fd)
+				closeSocket(fd)
+				if err != nil {
+					t.Fatalf("run=%d ttl=%d flow=%d localPort: %v", run, ttl, flowID, err)
+				}
+				if srcPort <= 0 {
+					t.Fatalf("run=%d ttl=%d flow=%d got non-positive srcPort %d", run, ttl, flowID, srcPort)
+				}
+				tr.saveFlowPort(flowID, srcPort)
+
+				if prev, ok := srcByFlow[flowID]; ok && prev != srcPort {
+					t.Errorf("run=%d ttl=%d flow=%d srcPort=%d, want %d", run, ttl, flowID, srcPort, prev)
+				} else {
+					srcByFlow[flowID] = srcPort
+				}
+				if prev, ok := dstByFlow[flowID]; ok && prev != dstPort {
+					t.Errorf("run=%d ttl=%d flow=%d dstPort=%d, want %d", run, ttl, flowID, dstPort, prev)
+				} else {
+					dstByFlow[flowID] = dstPort
+				}
+				if got := tr.flowPorts[flowID]; got != srcPort {
+					t.Errorf("run=%d ttl=%d flow=%d flowPorts[%d]=%d, want %d", run, ttl, flowID, flowID, got, srcPort)
+				}
+			}
+		}
+	}
+
+	if dstByFlow[1] == dstByFlow[2] {
+		t.Errorf("flow 1 dstPort %d equals flow 2 dstPort %d, want distinct", dstByFlow[1], dstByFlow[2])
+	}
+}

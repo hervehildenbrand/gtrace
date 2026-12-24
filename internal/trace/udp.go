@@ -15,15 +15,17 @@ import (
 
 // UDPTracer implements traceroute using UDP probes.
 type UDPTracer struct {
-	config *Config
-	id     int
+	config    *Config
+	id        int
+	flowPorts map[int]int
 }
 
 // NewUDPTracer creates a new UDP tracer with the given configuration.
 func NewUDPTracer(cfg *Config) *UDPTracer {
 	return &UDPTracer{
-		config: cfg,
-		id:     os.Getpid() & 0xffff,
+		config:    cfg,
+		id:        os.Getpid() & 0xffff,
+		flowPorts: make(map[int]int),
 	}
 }
 
@@ -79,7 +81,7 @@ func (t *UDPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 			var localErr error
 			d, pr := runMTUDiscovery(probeCtx, mtuState, func(size int) (MTUProbeEvent, *probeResult) {
 				probeNum++
-				pr, err := t.sendProbe(conn, target, ttl, probeNum, size)
+				pr, err := t.sendProbe(conn, target, ttl, probeNum, 0, size)
 				if err != nil && isLocalSendError(err) {
 					if !sentAny {
 						localErr = err
@@ -111,7 +113,7 @@ func (t *UDPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 			if t.config.ECMPFlows > 0 {
 				flowID = i + 1
 			}
-			pr, err := t.sendProbe(conn, target, ttl, probeNum, 0)
+			pr, err := t.sendProbe(conn, target, ttl, probeNum, flowID, 0)
 			if err != nil {
 				if isLocalSendError(err) {
 					if !sentAny {
@@ -196,16 +198,16 @@ func (t *UDPTracer) Trace(ctx context.Context, target net.IP, callback HopCallba
 }
 
 // sendProbe sends a single UDP probe and waits for ICMP response.
-// Supports both IPv4 and IPv6 targets. mtuSize > 0 pads the probe to that
-// total IP-layer size.
-func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, mtuSize int) (*probeResult, error) {
-	port := t.getPort(seq)
+// Supports both IPv4 and IPv6 targets. flowID > 0 keeps the 5-tuple stable
+// across hops and distinguishes probes by UDP length. mtuSize > 0 pads the
+// probe to that total IP-layer size.
+func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, flowID, mtuSize int) (*probeResult, error) {
+	port := t.probePort(seq, flowID)
 
 	// Create UDP socket with specific TTL/Hop Limit
-	domain := SocketDomain(target)
-	fd, err := createRawSocket(domain, syscall.SOCK_DGRAM, syscall.IPPROTO_UDP)
+	fd, err := t.openUDPSocket(target, flowID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create UDP socket: %w", err)
+		return nil, err
 	}
 	defer closeSocket(fd)
 
@@ -238,6 +240,11 @@ func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, mtuSize i
 
 	// Build payload
 	payload := t.buildPayload(ttl, seq, target, mtuSize)
+	if flowID > 0 && mtuSize == 0 {
+		// Distinguish consecutive probes that share the same ECMP 5-tuple.
+		payload = append(payload, make([]byte, seq%64)...)
+	}
+	udpLen := 8 + len(payload)
 
 	start := time.Now()
 
@@ -253,6 +260,9 @@ func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, mtuSize i
 	srcPort, err := localPort(fd)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get local UDP port: %w", err)
+	}
+	if flowID > 0 {
+		t.saveFlowPort(flowID, srcPort)
 	}
 
 	// Set read deadline on ICMP socket
@@ -304,7 +314,7 @@ func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, mtuSize i
 		// Check for Time Exceeded (intermediate hop)
 		if isTimeExceeded(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.TimeExceeded); ok {
-				if matchPorts(body.Data, syscall.IPPROTO_UDP, srcPort, port) {
+				if matchPorts(body.Data, syscall.IPPROTO_UDP, srcPort, port) && (flowID == 0 || matchUDPLength(body.Data, udpLen)) {
 					mplsLabels, ifInfo := convertExtensions(body.Extensions)
 					ipid := ExtractIPID(body.Data)
 					origTTL := ExtractOriginalTTL(body.Data)
@@ -321,7 +331,7 @@ func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, mtuSize i
 		// Check for Packet Too Big (IPv6 path MTU discovery)
 		if isPacketTooBig(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.PacketTooBig); ok {
-				if matchPorts(body.Data, syscall.IPPROTO_UDP, srcPort, port) {
+				if matchPorts(body.Data, syscall.IPPROTO_UDP, srcPort, port) && (flowID == 0 || matchUDPLength(body.Data, udpLen)) {
 					mtu, _ := ParseMTUFromICMPv6PacketTooBig(reply[:n])
 					return &probeResult{IP: peerIP, RTT: rtt, ResponseTTL: responseTTL, MTU: mtu, ICMPType: 2, ICMPCode: rm.Code}, nil
 				}
@@ -331,7 +341,7 @@ func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, mtuSize i
 		// Check for Destination Unreachable (target reached, port unreachable)
 		if isDestUnreachable(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.DstUnreach); ok {
-				if matchPorts(body.Data, syscall.IPPROTO_UDP, srcPort, port) {
+				if matchPorts(body.Data, syscall.IPPROTO_UDP, srcPort, port) && (flowID == 0 || matchUDPLength(body.Data, udpLen)) {
 					// Check for IPv4 Fragmentation Needed (Code 4) with MTU discovery
 					var mtu int
 					if !isV6 && rm.Code == 4 && t.config.DiscoverMTU && n >= 8 {
@@ -358,6 +368,47 @@ func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, mtuSize i
 			return nil, &net.OpError{Op: "read", Err: &timeoutError{}}
 		}
 	}
+}
+
+// probePort returns the UDP destination port for a probe. When flowID > 0,
+// the port depends only on flowID so the flow stays stable across hops.
+func (t *UDPTracer) probePort(seq, flowID int) int {
+	if flowID > 0 {
+		return int(GenerateFlowID(flowID))
+	}
+	return t.getPort(seq)
+}
+
+// openUDPSocket creates a UDP probe socket, rebinding the saved source port
+// when flowID > 0 already has one.
+func (t *UDPTracer) openUDPSocket(target net.IP, flowID int) (socketFD, error) {
+	fd, err := createRawSocket(SocketDomain(target), syscall.SOCK_DGRAM, syscall.IPPROTO_UDP)
+	if err != nil {
+		return invalidSocket, fmt.Errorf("failed to create UDP socket: %w", err)
+	}
+	if flowID > 0 && t.flowPorts[flowID] > 0 {
+		if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+			closeSocket(fd)
+			return invalidSocket, fmt.Errorf("failed to set SO_REUSEADDR: %w", err)
+		}
+		bindIP := net.IPv4zero
+		if IsIPv6(target) {
+			bindIP = net.IPv6zero
+		}
+		if err := syscall.Bind(int(fd), buildSockaddr(bindIP, t.flowPorts[flowID])); err != nil {
+			closeSocket(fd)
+			return invalidSocket, fmt.Errorf("failed to bind UDP flow port %d: %w", t.flowPorts[flowID], err)
+		}
+	}
+	return fd, nil
+}
+
+// saveFlowPort records the local UDP source port assigned to flowID.
+func (t *UDPTracer) saveFlowPort(flowID, srcPort int) {
+	if t.flowPorts == nil {
+		t.flowPorts = make(map[int]int)
+	}
+	t.flowPorts[flowID] = srcPort
 }
 
 // getPort returns the UDP destination port for a given sequence number.

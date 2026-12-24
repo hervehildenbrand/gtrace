@@ -2,8 +2,10 @@
 package trace
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
+	"syscall"
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
@@ -56,12 +58,22 @@ func DetectECMP(h *hop.Hop) ECMPInfo {
 // GenerateFlowID generates a unique flow identifier for Paris traceroute style probing.
 // Different flow IDs will take different paths through ECMP load balancers.
 // For ICMP: this affects the checksum calculation
-// For UDP: this is used as the source port offset
+// For UDP: this is used as the destination port offset
 func GenerateFlowID(probeNum int) uint16 {
 	// Use probe number with some variation to create distinct flow IDs
 	// Base port for UDP is typically 33434, so we offset from there
 	// For ICMP, this value will be incorporated into the payload to affect checksum
 	return uint16(33434 + probeNum*7) // Prime multiplier for better distribution
+}
+
+// matchUDPLength reports whether an ICMP error payload quotes a UDP header
+// whose Length field equals length.
+func matchUDPLength(data []byte, length int) bool {
+	proto, l4, ok := quotedTransport(data)
+	if !ok || proto != syscall.IPPROTO_UDP || len(l4) < 6 {
+		return false
+	}
+	return int(binary.BigEndian.Uint16(l4[4:6])) == length
 }
 
 // ECMPType classifies the type of ECMP load balancing observed.

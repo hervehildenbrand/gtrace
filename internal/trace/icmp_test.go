@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -398,6 +399,57 @@ func TestProbeSize_IsTotalIPSize(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestICMPFlow_ConstantChecksum(t *testing.T) {
+	cases := []struct {
+		name   string
+		target net.IP
+		psh    []byte
+	}{
+		{
+			name:   "ipv4",
+			target: net.ParseIP("8.8.8.8"),
+		},
+		{
+			name:   "ipv6",
+			target: net.ParseIP("2001:db8::1"),
+			psh:    icmp.IPv6PseudoHeader(net.ParseIP("2001:db8::2"), net.ParseIP("2001:db8::1")),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := NewICMPTracer(&Config{ECMPFlows: 2})
+			checksums := make(map[uint16]struct{})
+			for seq := 0; seq <= 65535; seq++ {
+				ttl := seq%30 + 1
+				msg := tr.buildEchoRequestForIP(ttl, seq, tc.target, 1, 0)
+				data, err := msg.Marshal(tc.psh)
+				if err != nil {
+					t.Fatalf("marshal seq=%d ttl=%d: %v", seq, ttl, err)
+				}
+				checksums[binary.BigEndian.Uint16(data[2:4])] = struct{}{}
+			}
+			if len(checksums) != 1 {
+				t.Fatalf("flow 1 produced %d distinct checksums across 65536 seqs and TTLs 1..30, want 1", len(checksums))
+			}
+
+			var flow1Sum uint16
+			for sum := range checksums {
+				flow1Sum = sum
+			}
+			msg2 := tr.buildEchoRequestForIP(1, 0, tc.target, 2, 0)
+			data2, err := msg2.Marshal(tc.psh)
+			if err != nil {
+				t.Fatalf("marshal flow 2: %v", err)
+			}
+			flow2Sum := binary.BigEndian.Uint16(data2[2:4])
+			if flow2Sum == flow1Sum {
+				t.Errorf("flow 2 checksum %#04x equals flow 1 checksum %#04x, want distinct", flow2Sum, flow1Sum)
+			}
+		})
 	}
 }
 

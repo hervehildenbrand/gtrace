@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -389,8 +390,9 @@ func (t *ICMPTracer) buildEchoRequest(ttl, seq int) *icmp.Message {
 }
 
 // buildEchoRequestForIP creates an ICMP Echo Request message for the given IP version.
-// When flowID > 0, extra bytes are appended to vary the ICMP checksum for ECMP path
-// diversity. When mtuSize > 0 (or config.ProbeSize > 0), the payload is padded so
+// When flowID > 0, the payload carries only flowID and the one's complement of seq
+// so the ICMP checksum stays constant across TTLs and sequence numbers for that flow.
+// When mtuSize > 0 (or config.ProbeSize > 0), the payload is padded so
 // the packet's total IP-layer size (IP header + ICMP header + payload) matches it.
 func (t *ICMPTracer) buildEchoRequestForIP(ttl, seq int, target net.IP, flowID, mtuSize int) *icmp.Message {
 	var msgType icmp.Type
@@ -400,15 +402,15 @@ func (t *ICMPTracer) buildEchoRequestForIP(ttl, seq int, target net.IP, flowID, 
 		msgType = ipv4.ICMPTypeEcho
 	}
 
-	payload := []byte(fmt.Sprintf("gtr-%d-%d", ttl, seq))
+	var payload []byte
 	if flowID > 0 {
-		// Append flow-specific bytes to vary ICMP checksum for ECMP
-		flowBytes := make([]byte, 4)
-		flowBytes[0] = byte(flowID >> 24)
-		flowBytes[1] = byte(flowID >> 16)
-		flowBytes[2] = byte(flowID >> 8)
-		flowBytes[3] = byte(flowID)
-		payload = append(payload, flowBytes...)
+		// ^uint16(seq) cancels uint16(seq) in one's-complement checksum math,
+		// keeping the ICMP checksum constant for a given flowID.
+		payload = make([]byte, 6)
+		binary.BigEndian.PutUint32(payload[0:4], uint32(flowID))
+		binary.BigEndian.PutUint16(payload[4:6], ^uint16(seq))
+	} else {
+		payload = []byte(fmt.Sprintf("gtr-%d-%d", ttl, seq))
 	}
 
 	// Pad payload so total IP-layer size equals mtuSize or ProbeSize.
