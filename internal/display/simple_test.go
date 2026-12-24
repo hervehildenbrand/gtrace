@@ -240,6 +240,22 @@ func TestSimpleRenderer_RenderHop_ShowsICMPCode(t *testing.T) {
 	}
 }
 
+func TestSimpleRenderer_RenderHop_ShowsICMPv6Code(t *testing.T) {
+	r := NewSimpleRenderer()
+	h := hop.NewHop(1)
+	h.Probes = append(h.Probes, hop.Probe{
+		IP:       net.ParseIP("2001:db8::1"),
+		RTT:      5 * time.Millisecond,
+		ICMPType: 3,
+		ICMPCode: 2, // IPv6 beyond scope
+	})
+
+	result := r.RenderHop(h)
+	if !strings.Contains(result, "[!S]") {
+		t.Errorf("expected [!S] in IPv6 output, got %q", result)
+	}
+}
+
 func TestSimpleRenderer_FormatRTT_FormatsMilliseconds(t *testing.T) {
 	r := NewSimpleRenderer()
 

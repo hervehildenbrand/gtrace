@@ -231,7 +231,7 @@ func classifyMTUProbe(pr *probeResult, err error) MTUProbeEvent {
 		return MTUProbeEvent{Type: MTUEventTimeout}
 	}
 	switch {
-	case pr.ICMPType == 3 && pr.ICMPCode == 4: // IPv4 Fragmentation Needed
+	case !IsIPv6(pr.IP) && pr.ICMPType == 3 && pr.ICMPCode == 4: // IPv4 Fragmentation Needed
 		return MTUProbeEvent{Type: MTUEventFragNeeded, ReportedMTU: pr.MTU}
 	case pr.ICMPType == 2: // ICMPv6 Packet Too Big
 		return MTUProbeEvent{Type: MTUEventFragNeeded, ReportedMTU: pr.MTU}

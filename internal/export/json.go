@@ -201,17 +201,8 @@ func (e *JSONExporter) convertProbe(p hop.Probe) ExportedProbe {
 func icmpCodeForExport(h *hop.Hop) string {
 	for _, p := range h.Probes {
 		if p.ICMPType == 3 {
-			switch p.ICMPCode {
-			case 0:
-				return "network_unreachable"
-			case 1:
-				return "host_unreachable"
-			case 3:
-				return "port_unreachable"
-			case 4:
-				return "fragmentation_needed"
-			case 9, 10, 13:
-				return "admin_prohibited"
+			if name := hop.DecodeUnreach(p.IP, p.ICMPCode).Name; name != "" {
+				return name
 			}
 		}
 	}

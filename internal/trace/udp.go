@@ -327,9 +327,9 @@ func (t *UDPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 		if isDestUnreachable(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.DstUnreach); ok {
 				if matchPorts(body.Data, syscall.IPPROTO_UDP, srcPort, port) {
-					// Check for Fragmentation Needed (Code 4) with MTU discovery
+					// Check for IPv4 Fragmentation Needed (Code 4) with MTU discovery
 					var mtu int
-					if rm.Code == 4 && t.config.DiscoverMTU && n >= 8 {
+					if !isV6 && rm.Code == 4 && t.config.DiscoverMTU && n >= 8 {
 						mtu = int(reply[6])<<8 | int(reply[7])
 						if mtu < MinMTU {
 							mtu = 0

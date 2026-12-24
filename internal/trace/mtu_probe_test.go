@@ -207,6 +207,17 @@ func TestClassifyMTUProbe(t *testing.T) {
 	}
 }
 
+func TestClassifyMTUProbe_IPv6PortUnreachable(t *testing.T) {
+	ev := classifyMTUProbe(&probeResult{
+		IP:       net.ParseIP("2001:db8::1"),
+		ICMPType: 3,
+		ICMPCode: 4,
+	}, nil)
+	if ev.Type != MTUEventHopReply {
+		t.Errorf("classifyMTUProbe(v6 type 3 code 4) = {%v %d}, want {%v 0}", ev.Type, ev.ReportedMTU, MTUEventHopReply)
+	}
+}
+
 func TestRunMTUDiscovery_ReturnsVerdictAndLastHopReply(t *testing.T) {
 	s := NewMTUProbeState(1500, MinMTU)
 	hopIP := net.ParseIP("10.0.0.1")

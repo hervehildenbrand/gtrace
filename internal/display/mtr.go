@@ -408,7 +408,7 @@ func (m *MTRModel) formatStatsRow(stats *HopStats) string {
 
 	// ICMP code indicator (for Dest Unreachable codes)
 	if stats.LastICMPType == 3 {
-		indicator := icmpCodeIndicator(stats.LastICMPCode)
+		indicator := hop.DecodeUnreach(stats.LastIP, stats.LastICMPCode).Indicator
 		if indicator != "" {
 			b.WriteString(" ")
 			b.WriteString(timeoutStyle.Render(indicator))
@@ -832,22 +832,4 @@ func classifyECMP(flowPaths map[int]map[string]int) string {
 	}
 
 	return ""
-}
-
-// icmpCodeIndicator returns a short display indicator for ICMP Dest Unreachable codes.
-func icmpCodeIndicator(code int) string {
-	switch code {
-	case 0:
-		return "[!N]"
-	case 1:
-		return "[!H]"
-	case 3:
-		return "[!P]"
-	case 4:
-		return "[!F]"
-	case 9, 10, 13:
-		return "[!X]"
-	default:
-		return ""
-	}
 }

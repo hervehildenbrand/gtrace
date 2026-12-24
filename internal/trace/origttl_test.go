@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"net"
 	"testing"
 )
 
@@ -45,6 +46,27 @@ func TestExtractOriginalTTL(t *testing.T) {
 				t.Errorf("ExtractOriginalTTL() = %d, want %d", got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestExtractOriginalTTL_IPv6(t *testing.T) {
+	// IPv6 header: version=6, traffic class/flow label, payload len, next header, hop limit (byte 7), src 2001:db8::1
+	src := net.ParseIP("2001:db8::1").To16()
+	hdr := make([]byte, 40)
+	hdr[0] = 0x60
+	hdr[7] = 1
+	copy(hdr[8:24], src)
+
+	if got := ExtractOriginalTTL(hdr); got != 1 {
+		t.Errorf("ExtractOriginalTTL(IPv6 hop limit 1) = %d, want 1", got)
+	}
+
+	if got := ExtractOriginalTTL(hdr[:7]); got != -1 {
+		t.Errorf("ExtractOriginalTTL(IPv6 truncated 7 bytes) = %d, want -1", got)
+	}
+
+	if got := ExtractOriginalTTL([]byte{0x50, 0, 0, 0, 0, 0, 0, 1, 2}); got != -1 {
+		t.Errorf("ExtractOriginalTTL(unknown IP version 5) = %d, want -1", got)
 	}
 }
 

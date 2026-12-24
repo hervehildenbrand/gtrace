@@ -352,9 +352,9 @@ func (t *ICMPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, flowID, 
 		if isDestUnreachable(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.DstUnreach); ok {
 				if matchEcho(body.Data, t.id, seq) {
-					// Check for Fragmentation Needed (Code 4) with MTU discovery
+					// Check for IPv4 Fragmentation Needed (Code 4) with MTU discovery
 					var mtu int
-					if rm.Code == 4 && t.config.DiscoverMTU && n >= 8 {
+					if !isV6 && rm.Code == 4 && t.config.DiscoverMTU && n >= 8 {
 						// Next-Hop MTU is in bytes 6-7 of raw ICMP message
 						mtu = int(reply[6])<<8 | int(reply[7])
 						if mtu < MinMTU {

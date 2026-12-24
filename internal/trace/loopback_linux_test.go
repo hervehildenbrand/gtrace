@@ -183,3 +183,29 @@ func TestLoopback_NoRoute_ReturnsError(t *testing.T) {
 		})
 	}
 }
+
+func TestLoopback_IPv6UDPMTU_ReachesTarget(t *testing.T) {
+	pc, err := net.ListenPacket("ip6:ipv6-icmp", "::1")
+	if err != nil {
+		t.Skipf("IPv6 raw ICMP socket or ::1 unavailable: %v", err)
+	}
+	pc.Close()
+
+	cfg := DefaultConfig()
+	cfg.Protocol = ProtocolUDP
+	cfg.DiscoverMTU = true
+	cfg.MaxHops = 1
+	cfg.PacketsPerHop = 1
+	cfg.Timeout = 200 * time.Millisecond
+
+	res, err := NewUDPTracer(cfg).Trace(context.Background(), net.ParseIP("::1"), nil)
+	if err != nil {
+		t.Fatalf("IPv6 UDP MTU trace failed: %v", err)
+	}
+	if !res.ReachedTarget {
+		t.Fatalf("expected ReachedTarget=true at hop 1, got false (hops=%d)", len(res.Hops))
+	}
+	if len(res.Hops) != 1 {
+		t.Fatalf("expected 1 hop, got %d", len(res.Hops))
+	}
+}
