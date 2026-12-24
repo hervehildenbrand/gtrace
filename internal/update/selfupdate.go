@@ -134,6 +134,40 @@ func extractBinary(archivePath, assetName string) (string, error) {
 	return extractFromTarGz(archivePath)
 }
 
+func writeTempBinary(r io.Reader, name string) (string, error) {
+	tmpFile, err := os.CreateTemp("", "gtrace-bin-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	n, err := io.Copy(tmpFile, io.LimitReader(r, maxUpdateBytes+1))
+	if err != nil {
+		tmpFile.Close()
+		return "", err
+	}
+	if n > maxUpdateBytes {
+		tmpFile.Close()
+		return "", fmt.Errorf("binary exceeds maximum allowed size (%d bytes)", maxUpdateBytes)
+	}
+	if n == 0 {
+		tmpFile.Close()
+		return "", fmt.Errorf("binary %q in archive is empty", name)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
+	}
+
+	keep = true
+	return tmpPath, nil
+}
+
 func extractFromTarGz(archivePath string) (string, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -169,38 +203,7 @@ func extractFromTarGz(archivePath string) (string, error) {
 			continue
 		}
 
-		tmpFile, err := os.CreateTemp("", "gtrace-bin-*")
-		if err != nil {
-			return "", err
-		}
-
-		n, err := io.Copy(tmpFile, io.LimitReader(tr, maxUpdateBytes+1))
-		if err != nil {
-			tmpFile.Close()
-			os.Remove(tmpFile.Name())
-			return "", err
-		}
-		if n > maxUpdateBytes {
-			tmpFile.Close()
-			os.Remove(tmpFile.Name())
-			return "", fmt.Errorf("binary exceeds maximum allowed size (%d bytes)", maxUpdateBytes)
-		}
-		if n == 0 {
-			tmpFile.Close()
-			os.Remove(tmpFile.Name())
-			return "", fmt.Errorf("binary %q in archive is empty", binaryName)
-		}
-		if err := tmpFile.Close(); err != nil {
-			os.Remove(tmpFile.Name())
-			return "", err
-		}
-
-		if err := os.Chmod(tmpFile.Name(), 0o755); err != nil {
-			os.Remove(tmpFile.Name())
-			return "", err
-		}
-
-		return tmpFile.Name(), nil
+		return writeTempBinary(tr, binaryName)
 	}
 
 	return "", fmt.Errorf("binary %q not found in archive", binaryName)
@@ -216,7 +219,7 @@ func extractFromZip(archivePath string) (string, error) {
 	binaryName := "gtrace"
 
 	for _, f := range r.File {
-		if f.FileInfo().IsDir() || !f.Mode().IsRegular() {
+		if !f.Mode().IsRegular() {
 			continue
 		}
 
@@ -230,40 +233,9 @@ func extractFromZip(archivePath string) (string, error) {
 			return "", err
 		}
 
-		tmpFile, err := os.CreateTemp("", "gtrace-bin-*")
-		if err != nil {
-			rc.Close()
-			return "", err
-		}
-
-		n, err := io.Copy(tmpFile, io.LimitReader(rc, maxUpdateBytes+1))
+		tmpPath, err := writeTempBinary(rc, binaryName)
 		rc.Close()
-		if err != nil {
-			tmpFile.Close()
-			os.Remove(tmpFile.Name())
-			return "", err
-		}
-		if n > maxUpdateBytes {
-			tmpFile.Close()
-			os.Remove(tmpFile.Name())
-			return "", fmt.Errorf("binary exceeds maximum allowed size (%d bytes)", maxUpdateBytes)
-		}
-		if n == 0 {
-			tmpFile.Close()
-			os.Remove(tmpFile.Name())
-			return "", fmt.Errorf("binary %q in archive is empty", binaryName)
-		}
-		if err := tmpFile.Close(); err != nil {
-			os.Remove(tmpFile.Name())
-			return "", err
-		}
-
-		if err := os.Chmod(tmpFile.Name(), 0o755); err != nil {
-			os.Remove(tmpFile.Name())
-			return "", err
-		}
-
-		return tmpFile.Name(), nil
+		return tmpPath, err
 	}
 
 	return "", fmt.Errorf("binary %q not found in archive", binaryName)

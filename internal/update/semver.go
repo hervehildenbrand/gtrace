@@ -30,6 +30,9 @@ func ParseVersion(s string) (Version, error) {
 	if err != nil {
 		return Version{}, fmt.Errorf("invalid patch version: %w", err)
 	}
+	if major < 0 || minor < 0 || patch < 0 {
+		return Version{}, fmt.Errorf("invalid version (negative component): %q", s)
+	}
 	return Version{Major: major, Minor: minor, Patch: patch}, nil
 }
 

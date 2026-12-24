@@ -21,7 +21,7 @@ func resolveVersion(injected, module string) string {
 		return injected
 	}
 	if strings.HasPrefix(module, "v") {
-		if v, err := update.ParseVersion(module); err == nil && v.Major >= 0 && v.Minor >= 0 && v.Patch >= 0 {
+		if v, err := update.ParseVersion(module); err == nil {
 			return v.String()
 		}
 	}

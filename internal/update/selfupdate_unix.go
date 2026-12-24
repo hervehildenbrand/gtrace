@@ -9,13 +9,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 )
 
 var codesignPath = "/usr/bin/codesign"
 
 func replaceBinary(oldPath, newPath string) error {
+	var oldInfo os.FileInfo
 	mode := os.FileMode(0o755)
 	if info, err := os.Stat(oldPath); err == nil {
+		oldInfo = info
 		mode = info.Mode().Perm()
 	}
 
@@ -50,6 +53,10 @@ func replaceBinary(oldPath, newPath string) error {
 		return fmt.Errorf("codesign failed: %w", err)
 	}
 
+	if err := preserveOwner(tmpPath, oldInfo, os.Geteuid(), os.Chown); err != nil {
+		return fmt.Errorf("chown temp binary: %w", err)
+	}
+
 	if err := os.Chmod(tmpPath, mode); err != nil {
 		return fmt.Errorf("chmod temp binary: %w", err)
 	}
@@ -72,6 +79,18 @@ func replaceBinary(oldPath, newPath string) error {
 
 	keep = true
 	return nil
+}
+
+// preserveOwner restores oldInfo's UID/GID on path when running as root.
+func preserveOwner(path string, info os.FileInfo, euid int, chownFn func(string, int, int) error) error {
+	if euid != 0 || info == nil {
+		return nil
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	return chownFn(path, int(st.Uid), int(st.Gid))
 }
 
 // codesignIfMacOS ad-hoc signs the binary on macOS.

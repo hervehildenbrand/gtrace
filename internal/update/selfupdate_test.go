@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -960,4 +962,60 @@ func TestReplaceBinary_MissingNewBinary(t *testing.T) {
 	if err := replaceBinary(oldBin, missing); err == nil {
 		t.Fatal("expected error when new binary does not exist")
 	}
+}
+
+func TestPreserveOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gtrace")
+	if err := os.WriteFile(path, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("info.Sys() is %T, want *syscall.Stat_t", info.Sys())
+	}
+
+	t.Run("root calls chown with file uid and gid", func(t *testing.T) {
+		var called bool
+		var gotPath string
+		var gotUID, gotGID int
+		err := preserveOwner("/tmp/new-bin", info, 0, func(p string, uid, gid int) error {
+			called = true
+			gotPath, gotUID, gotGID = p, uid, gid
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("preserveOwner unexpected error: %v", err)
+		}
+		if !called {
+			t.Fatal("expected chownFn to be called when euid == 0")
+		}
+		if gotPath != "/tmp/new-bin" || gotUID != int(st.Uid) || gotGID != int(st.Gid) {
+			t.Errorf("chownFn called with (%q, %d, %d), want (%q, %d, %d)",
+				gotPath, gotUID, gotGID, "/tmp/new-bin", int(st.Uid), int(st.Gid))
+		}
+	})
+
+	t.Run("root returns chown error", func(t *testing.T) {
+		wantErr := errors.New("operation not permitted")
+		err := preserveOwner("/tmp/new-bin", info, 0, func(string, int, int) error {
+			return wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("preserveOwner error = %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("non-root does not call chown", func(t *testing.T) {
+		err := preserveOwner("/tmp/new-bin", info, 1000, func(string, int, int) error {
+			t.Fatal("chownFn should not be called when euid != 0")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("preserveOwner unexpected error: %v", err)
+		}
+	})
 }
