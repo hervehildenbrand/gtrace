@@ -166,6 +166,11 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 		}
 	}
 
+	srcPort, err := localPort(fd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get local TCP port: %w", err)
+	}
+
 	deadline := start.Add(t.config.Timeout)
 
 	// Protocol number for parsing ICMP messages
@@ -237,7 +242,7 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 		// Check for Time Exceeded (intermediate hop)
 		if isTimeExceeded(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.TimeExceeded); ok {
-				if t.isOurProbeForIP(body.Data, port, target) {
+				if matchPorts(body.Data, syscall.IPPROTO_TCP, srcPort, port) {
 					var mplsLabels []hop.MPLSLabel
 					var ifInfo *hop.InterfaceInfo
 					if n > 8 {
@@ -261,7 +266,7 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 		// Check for Destination Unreachable (target reached but filtered)
 		if isDestUnreachable(rm.Type, target) {
 			if body, ok := rm.Body.(*icmp.DstUnreach); ok {
-				if t.isOurProbeForIP(body.Data, port, target) {
+				if matchPorts(body.Data, syscall.IPPROTO_TCP, srcPort, port) {
 					// Check for Fragmentation Needed (Code 4) with MTU discovery
 					var mtu int
 					if rm.Code == 4 && t.config.DiscoverMTU && n >= 8 {
@@ -311,33 +316,4 @@ func (t *TCPTracer) checkTCPConnection(fd socketFD) bool {
 	}
 	// val == 0 means connected, ECONNREFUSED means RST received (target reached)
 	return val == 0 || val == int(errConnRefused)
-}
-
-// isOurProbe checks if the ICMP response contains our original TCP packet (IPv4 only, for backward compatibility).
-func (t *TCPTracer) isOurProbe(data []byte, expectedPort int) bool {
-	// Data contains original IP header (20 bytes) + TCP header
-	if len(data) < 24 {
-		return false
-	}
-
-	// Extract destination port from TCP header (offset 22-23 in the returned data)
-	// IP header is 20 bytes, TCP dest port is at offset 2 in TCP header
-	dstPort := int(data[22])<<8 | int(data[23])
-	return dstPort == expectedPort
-}
-
-// isOurProbeForIP checks if the ICMP response contains our original TCP packet.
-// Handles both IPv4 (20 byte header) and IPv6 (40 byte header).
-func (t *TCPTracer) isOurProbeForIP(data []byte, expectedPort int, target net.IP) bool {
-	ipHdrSize := IPHeaderSize(target)
-	minLen := ipHdrSize + 4 // Need IP header + at least 4 bytes of TCP header (for dest port)
-	if len(data) < minLen {
-		return false
-	}
-
-	// Extract destination port from TCP header
-	// TCP dest port is at offset 2 in TCP header
-	portOffset := ipHdrSize + 2
-	dstPort := int(data[portOffset])<<8 | int(data[portOffset+1])
-	return dstPort == expectedPort
 }

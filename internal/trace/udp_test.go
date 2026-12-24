@@ -104,39 +104,39 @@ func TestUDPTracer_BuildSockaddr_IPv6(t *testing.T) {
 }
 
 func TestUDPTracer_IsOurProbe_IPv4(t *testing.T) {
-	cfg := DefaultConfig()
-	tracer := NewUDPTracer(cfg)
-	target := net.ParseIP("8.8.8.8")
-
 	// Build mock data: 20 byte IPv4 header + 8 byte UDP header
 	data := make([]byte, 28)
-	// Dest port at offset 22-23 (20 byte IP header + 2 byte offset in UDP)
-	data[22] = 0x82 // 33434 >> 8
-	data[23] = 0x9a // 33434 & 0xff
+	data[0] = 0x45 // IPv4, IHL=5 (20 bytes)
+	data[9] = syscall.IPPROTO_UDP
+	// Src port 51234 (0xc822) at offset 20-21, dest port 33434 (0x829a) at offset 22-23
+	data[20] = 0xc8
+	data[21] = 0x22
+	data[22] = 0x82
+	data[23] = 0x9a
 
-	if !tracer.isOurProbeForIP(data, 33434, target) {
+	if !matchPorts(data, syscall.IPPROTO_UDP, 51234, 33434) {
 		t.Error("expected probe to be recognized as ours")
 	}
-	if tracer.isOurProbeForIP(data, 33435, target) {
+	if matchPorts(data, syscall.IPPROTO_UDP, 51234, 33435) {
 		t.Error("expected different port to not match")
 	}
 }
 
 func TestUDPTracer_IsOurProbe_IPv6(t *testing.T) {
-	cfg := DefaultConfig()
-	tracer := NewUDPTracer(cfg)
-	target := net.ParseIP("2001:4860:4860::8888")
-
 	// Build mock data: 40 byte IPv6 header + 8 byte UDP header
 	data := make([]byte, 48)
-	// Dest port at offset 42-43 (40 byte IP header + 2 byte offset in UDP)
-	data[42] = 0x82 // 33434 >> 8
-	data[43] = 0x9a // 33434 & 0xff
+	data[0] = 0x60 // IPv6
+	data[6] = syscall.IPPROTO_UDP
+	// Src port 51234 (0xc822) at offset 40-41, dest port 33434 (0x829a) at offset 42-43
+	data[40] = 0xc8
+	data[41] = 0x22
+	data[42] = 0x82
+	data[43] = 0x9a
 
-	if !tracer.isOurProbeForIP(data, 33434, target) {
+	if !matchPorts(data, syscall.IPPROTO_UDP, 51234, 33434) {
 		t.Error("expected IPv6 probe to be recognized as ours")
 	}
-	if tracer.isOurProbeForIP(data, 33435, target) {
+	if matchPorts(data, syscall.IPPROTO_UDP, 51234, 33435) {
 		t.Error("expected different port to not match")
 	}
 }

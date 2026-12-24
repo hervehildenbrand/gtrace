@@ -35,6 +35,10 @@ jobs:
       - name: Test
         run: go test -short -race ./...
 
+      - name: Loopback trace tests
+        if: runner.os == 'Linux'
+        run: sudo -E env "PATH=$PATH" go test ./internal/trace -run Loopback -v
+
   min-go:
     runs-on: ubuntu-latest
     steps:

@@ -66,6 +66,22 @@ func socketFDInt(fd socketFD) int {
 	return int(fd)
 }
 
+// localPort returns the local ephemeral port assigned to fd.
+func localPort(fd socketFD) (int, error) {
+	sa, err := syscall.Getsockname(int(fd))
+	if err != nil {
+		return 0, err
+	}
+	switch a := sa.(type) {
+	case *syscall.SockaddrInet4:
+		return a.Port, nil
+	case *syscall.SockaddrInet6:
+		return a.Port, nil
+	default:
+		return 0, fmt.Errorf("unexpected sockaddr type %T", sa)
+	}
+}
+
 // applyDontFragment sets the probing DF option on a net.PacketConn whose
 // concrete type exposes its file descriptor (net.IPConn, net.UDPConn).
 func applyDontFragment(pc net.PacketConn, ipv6 bool) error {
