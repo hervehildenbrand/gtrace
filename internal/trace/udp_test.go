@@ -222,3 +222,37 @@ func TestUDPFlow_StablePorts(t *testing.T) {
 		t.Errorf("flow 1 dstPort %d equals flow 2 dstPort %d, want distinct", dstByFlow[1], dstByFlow[2])
 	}
 }
+
+func TestUDPTracer_BuildProbePayload_ECMPLengthBoundedAndDistinct(t *testing.T) {
+	targets := []struct {
+		name string
+		ip   net.IP
+	}{
+		{"ipv4", net.ParseIP("192.0.2.1")},
+		{"ipv6", net.ParseIP("2001:db8::1")},
+	}
+	seqs := []int{1, 65, 129, 193}
+
+	for _, tc := range targets {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.ProbeSize = 1500
+			tr := NewUDPTracer(cfg)
+
+			hdr := IPHeaderSize(tc.ip) + 8
+			seen := make(map[int]int)
+			for _, seq := range seqs {
+				payload := tr.buildProbePayload(1, seq, 1, tc.ip, 0)
+				udpLen := 8 + len(payload)
+				totalIP := hdr + len(payload)
+				if totalIP > 1500 {
+					t.Errorf("seq=%d: total IP size %d exceeds 1500 (hdr=%d payload=%d)", seq, totalIP, hdr, len(payload))
+				}
+				if prev, dup := seen[udpLen]; dup {
+					t.Errorf("seq=%d: UDP length %d collides with seq=%d", seq, udpLen, prev)
+				}
+				seen[udpLen] = seq
+			}
+		})
+	}
+}

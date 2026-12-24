@@ -239,11 +239,7 @@ func (t *UDPTracer) sendProbe(conn *icmpConn, target net.IP, ttl, seq, flowID, m
 	sa := buildSockaddr(target, port)
 
 	// Build payload
-	payload := t.buildPayload(ttl, seq, target, mtuSize)
-	if flowID > 0 && mtuSize == 0 {
-		// Distinguish consecutive probes that share the same ECMP 5-tuple.
-		payload = append(payload, make([]byte, seq%64)...)
-	}
+	payload := t.buildProbePayload(ttl, seq, flowID, target, mtuSize)
 	udpLen := 8 + len(payload)
 
 	start := time.Now()
@@ -422,6 +418,29 @@ func (t *UDPTracer) getPort(seq int) int {
 		offset += 65535
 	}
 	return offset + 1
+}
+
+// buildProbePayload builds the UDP payload for a probe. When flowID > 0 and
+// mtuSize == 0, it varies length by seq % 256 so late replies sharing an ECMP
+// 5-tuple remain distinguishable; if growing would exceed 1500 total IP bytes,
+// it shrinks the padding instead (never below the base prefix).
+func (t *UDPTracer) buildProbePayload(ttl, seq, flowID int, target net.IP, mtuSize int) []byte {
+	payload := t.buildPayload(ttl, seq, target, mtuSize)
+	if flowID > 0 && mtuSize == 0 {
+		offset := seq % 256
+		hdr := IPHeaderSize(target) + 8
+		if hdr+len(payload)+offset > 1500 {
+			minLen := len(fmt.Sprintf("gtr-%d-%d", ttl, seq))
+			newLen := len(payload) - offset
+			if newLen < minLen {
+				newLen = minLen
+			}
+			payload = payload[:newLen]
+		} else {
+			payload = append(payload, make([]byte, offset)...)
+		}
+	}
+	return payload
 }
 
 // buildPayload creates the UDP payload. mtuSize > 0 (or config.ProbeSize > 0)

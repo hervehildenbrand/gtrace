@@ -86,13 +86,9 @@ func (ct *ContinuousTracer) Run(ctx context.Context, target net.IP, probeCallbac
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			// Log error but continue with next cycle
-			continue
-		}
-
-		// Notify cycle complete
-		reached := result != nil && result.ReachedTarget
-		if cycleCallback != nil {
+		} else if cycleCallback != nil {
+			// Notify cycle complete
+			reached := result != nil && result.ReachedTarget
 			cycleCallback(cycle, reached)
 		}
 

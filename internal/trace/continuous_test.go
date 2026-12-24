@@ -2,8 +2,10 @@ package trace
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -347,5 +349,37 @@ func TestContinuousTracer_Run_TimeoutProbe(t *testing.T) {
 	}
 	if pr.IP != nil {
 		t.Error("expected nil IP for timeout probe")
+	}
+}
+
+func TestContinuousTracer_Run_ErrorWaitsInterval(t *testing.T) {
+	cfg := DefaultConfig()
+
+	var traceCalls atomic.Int64
+	var cycleCalls atomic.Int64
+
+	mockTracer := &mockContinuousTracer{
+		traceFn: func(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
+			traceCalls.Add(1)
+			return nil, errors.New("network is unreachable")
+		},
+	}
+
+	ct := NewContinuousTracer(cfg, mockTracer, 30*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+
+	err := ct.Run(ctx, net.ParseIP("192.0.2.1"), nil, func(int, bool) {
+		cycleCalls.Add(1)
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if got := cycleCalls.Load(); got != 0 {
+		t.Errorf("expected cycleCallback never called on errors, got %d calls", got)
+	}
+	if got := traceCalls.Load(); got < 1 || got > 4 {
+		t.Errorf("expected bounded Trace calls in [1, 4] over 80ms with 30ms interval, got %d", got)
 	}
 }

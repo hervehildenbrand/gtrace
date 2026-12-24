@@ -37,7 +37,9 @@ jobs:
 
       - name: Loopback trace tests
         if: runner.os == 'Linux'
-        run: sudo -E env "PATH=$PATH" go test ./internal/trace -run Loopback -v
+        run: |
+          sudo -E env "PATH=$PATH" go test ./internal/trace -run Loopback -skip TestLoopback_NoRoute_ReturnsError -v
+          sudo -E unshare -n -- env "PATH=$PATH" go test ./internal/trace -run TestLoopback_NoRoute_ReturnsError -v
 
   min-go:
     runs-on: ubuntu-latest

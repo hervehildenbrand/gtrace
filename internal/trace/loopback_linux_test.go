@@ -208,4 +208,94 @@ func TestLoopback_IPv6UDPMTU_ReachesTarget(t *testing.T) {
 	if len(res.Hops) != 1 {
 		t.Fatalf("expected 1 hop, got %d", len(res.Hops))
 	}
+	if res.Hops[0].TTL != 1 {
+		t.Fatalf("expected hop TTL 1, got %d", res.Hops[0].TTL)
+	}
+}
+
+func TestLoopback_UDPFlow_StableAndMatched(t *testing.T) {
+	cases := []struct {
+		name       string
+		probeProto string
+		probeAddr  string
+		target     string
+		isV6       bool
+	}{
+		{"ipv4", "ip4:icmp", "0.0.0.0", "127.0.0.1", false},
+		{"ipv6", "ip6:ipv6-icmp", "::1", "::1", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pc, err := net.ListenPacket(tc.probeProto, tc.probeAddr)
+			if err != nil {
+				if tc.isV6 {
+					t.Skipf("IPv6 raw ICMP socket or ::1 unavailable: %v", err)
+				}
+				if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+					t.Skipf("raw ICMP socket not permitted: %v", err)
+				}
+				t.Fatalf("failed to probe raw ICMP socket: %v", err)
+			}
+			pc.Close()
+
+			cfg := DefaultConfig()
+			cfg.Protocol = ProtocolUDP
+			cfg.ECMPFlows = 2
+			cfg.MaxHops = 1
+			cfg.Timeout = 200 * time.Millisecond
+
+			tracer := NewUDPTracer(cfg)
+			target := net.ParseIP(tc.target)
+
+			var firstPorts map[int]int
+			for run := 1; run <= 2; run++ {
+				res, err := tracer.Trace(context.Background(), target, nil)
+				if err != nil {
+					t.Fatalf("run %d: Trace failed: %v", run, err)
+				}
+				if !res.ReachedTarget {
+					t.Fatalf("run %d: expected ReachedTarget=true, got false", run)
+				}
+				if len(res.Hops) != 1 {
+					t.Fatalf("run %d: expected 1 hop, got %d", run, len(res.Hops))
+				}
+
+				seenFlows := make(map[int]bool)
+				timeouts := 0
+				for _, p := range res.Hops[0].Probes {
+					if p.Timeout || p.IP == nil {
+						timeouts++
+						continue
+					}
+					seenFlows[p.FlowID] = true
+				}
+				if timeouts != 0 {
+					t.Errorf("run %d: got %d timeouts, want 0", run, timeouts)
+				}
+				for _, flowID := range []int{1, 2} {
+					if !seenFlows[flowID] {
+						t.Errorf("run %d: missing FlowID %d in hop probes (got %v)", run, flowID, seenFlows)
+					}
+					if tracer.flowPorts[flowID] <= 0 {
+						t.Errorf("run %d: expected flowPorts[%d] > 0, got %d", run, flowID, tracer.flowPorts[flowID])
+					}
+				}
+
+				if run == 1 {
+					firstPorts = map[int]int{
+						1: tracer.flowPorts[1],
+						2: tracer.flowPorts[2],
+					}
+				} else {
+					for _, flowID := range []int{1, 2} {
+						if tracer.flowPorts[flowID] != firstPorts[flowID] {
+							t.Errorf("run %d: flowPorts[%d]=%d, want %d from run 1",
+								run, flowID, tracer.flowPorts[flowID], firstPorts[flowID])
+						}
+					}
+				}
+			}
+		})
+	}
 }
