@@ -593,3 +593,41 @@ func TestAllTools_JSONIsObject(t *testing.T) {
 		})
 	}
 }
+
+func TestListTools_DocumentJSONWrapperKeys(t *testing.T) {
+	tools := allTools()
+
+	for name, key := range map[string]string{
+		"list_probes": `{"probes": [...]}`,
+		"globalping":  `{"traces": [...]}`,
+		"ping":        `{"results": [...]}`,
+		"dns":         `{"results": [...]}`,
+	} {
+		if desc := tools[name].Description; !strings.Contains(desc, key) {
+			t.Errorf("tool %s description missing wrapper key %s:\n%s", name, key, desc)
+		}
+	}
+
+	mtrDesc := tools["mtr"].Description
+	for _, want := range []string{"45s", "truncated=true", "reachedTarget"} {
+		if !strings.Contains(mtrDesc, want) {
+			t.Errorf("mtr description missing %q:\n%s", want, mtrDesc)
+		}
+	}
+
+	geoDesc := tools["geo_lookup"].Description
+	if !strings.Contains(geoDesc, "private") {
+		t.Errorf("geo_lookup description missing private-IP error note:\n%s", geoDesc)
+	}
+
+	for name, tool := range tools {
+		prop, ok := tool.InputSchema.Properties["format"].(map[string]any)
+		if !ok {
+			t.Fatalf("tool %s missing format property map", name)
+		}
+		desc, _ := prop["description"].(string)
+		if !strings.Contains(desc, "JSON object") {
+			t.Errorf("tool %s format description missing 'JSON object': %q", name, desc)
+		}
+	}
+}
