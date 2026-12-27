@@ -3,8 +3,11 @@ package globalping
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -578,5 +581,148 @@ func TestClient_GetMeasurement_FailsAfterMaxRetries(t *testing.T) {
 	}
 	if calls != 4 {
 		t.Errorf("expected 4 calls (1 initial + 3 retries), got %d", calls)
+	}
+}
+
+func TestClient_ListProbes_FiltersByTagSubstring(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]Probe{
+			{Location: ProbeLocation{City: "London"}, Tags: []string{"datacenter-network"}},
+			{Location: ProbeLocation{City: "Tokyo"}, Tags: []string{"eyeball-network"}},
+		})
+	}))
+	defer server.Close()
+
+	client := NewClient("")
+	client.baseURL = server.URL
+
+	probes, err := client.ListProbes(context.Background(), &ProbeFilter{Tag: "DATACENTER"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(probes) != 1 || probes[0].Location.City != "London" {
+		t.Fatalf("got %+v, want single London probe matching datacenter-network", probes)
+	}
+}
+
+func TestWaitFor_Deadline(t *testing.T) {
+	if defaultWaitDeadline != 2*time.Minute {
+		t.Fatalf("defaultWaitDeadline = %v, want 2m", defaultWaitDeadline)
+	}
+	orig := defaultWaitDeadline
+	defaultWaitDeadline = 40 * time.Millisecond
+	defer func() { defaultWaitDeadline = orig }()
+
+	calls := 0
+	_, err := waitFor(context.Background(), 10*time.Millisecond, func(ctx context.Context) (string, bool, error) {
+		calls++
+		return "", false, nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if calls == 0 {
+		t.Error("expected at least one poll call before deadline")
+	}
+}
+
+func TestCreateMeasurement_RateLimited(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"error":{"type":"too_many_requests","message":"Rate limit exceeded"}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("")
+	client.baseURL = server.URL
+	client.retryDelay = time.Millisecond
+
+	_, err := client.CreateMeasurement(context.Background(), &MeasurementRequest{
+		Type:      MeasurementTypeTraceroute,
+		Target:    "example.com",
+		Locations: []Location{{Magic: "Paris"}},
+	})
+	if err == nil {
+		t.Fatal("expected RateLimitError, got nil")
+	}
+	var rlErr *RateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("err is %T (%v), want *RateLimitError", err, err)
+	}
+	if rlErr.Reset != 120*time.Second {
+		t.Errorf("Reset = %v, want 2m0s", rlErr.Reset)
+	}
+	if !strings.Contains(rlErr.Error(), "2m0s") || !strings.Contains(rlErr.Error(), "--api-key") {
+		t.Errorf("error message = %q, want reset duration and --api-key hint", rlErr.Error())
+	}
+	if calls != 1 {
+		t.Errorf("calls = %d, want 1 (no retry on create 429)", calls)
+	}
+}
+
+func TestParseRateLimitReset(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name    string
+		headers map[string]string
+		want    time.Duration
+		minDur  time.Duration
+		maxDur  time.Duration
+	}{
+		{
+			name:    "integer Retry-After",
+			headers: map[string]string{"Retry-After": "120"},
+			want:    120 * time.Second,
+		},
+		{
+			name:    "HTTP-date Retry-After",
+			headers: map[string]string{"Retry-After": now.Add(90 * time.Second).UTC().Format(http.TimeFormat)},
+			minDur:  80 * time.Second,
+			maxDur:  95 * time.Second,
+		},
+		{
+			name:    "future Unix X-RateLimit-Reset",
+			headers: map[string]string{"X-RateLimit-Reset": strconv.FormatInt(now.Add(60*time.Second).Unix(), 10)},
+			minDur:  55 * time.Second,
+			maxDur:  65 * time.Second,
+		},
+		{
+			name:    "past Unix X-RateLimit-Reset",
+			headers: map[string]string{"X-RateLimit-Reset": strconv.FormatInt(now.Add(-60*time.Second).Unix(), 10)},
+			want:    0,
+		},
+		{
+			name:    "relative seconds X-RateLimit-Reset",
+			headers: map[string]string{"X-RateLimit-Reset": "45"},
+			want:    45 * time.Second,
+		},
+		{
+			name:    "missing headers",
+			headers: map[string]string{},
+			want:    0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			for k, v := range tc.headers {
+				h.Set(k, v)
+			}
+			got := parseRateLimitReset(h)
+			if tc.minDur > 0 || tc.maxDur > 0 {
+				if got < tc.minDur || got > tc.maxDur {
+					t.Errorf("parseRateLimitReset() = %v, want in [%v, %v]", got, tc.minDur, tc.maxDur)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Errorf("parseRateLimitReset() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

@@ -37,15 +37,15 @@ func TestTCPTracer_GetPort_ReturnsConfiguredPort(t *testing.T) {
 }
 
 func TestTCPTracer_DefaultPort_Is80(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.Protocol = ProtocolTCP
-	// Don't set port explicitly
-	tracer := NewTCPTracer(cfg)
-
-	// Should use default from config (33434 for UDP, but TCP typically uses 80)
-	// Our implementation should handle this
-	if tracer == nil {
-		t.Fatal("expected non-nil tracer")
+	if got := DefaultPort(ProtocolTCP); got != 80 {
+		t.Errorf("DefaultPort(ProtocolTCP) = %d, want 80", got)
+	}
+	if got := DefaultPort(ProtocolUDP); got != 33434 {
+		t.Errorf("DefaultPort(ProtocolUDP) = %d, want 33434", got)
+	}
+	tracer := NewTCPTracer(&Config{Protocol: ProtocolTCP})
+	if got := tracer.getPort(); got != 80 {
+		t.Errorf("NewTCPTracer(&Config{Protocol: ProtocolTCP}).getPort() = %d, want 80", got)
 	}
 }
 

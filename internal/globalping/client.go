@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -56,6 +57,76 @@ func NewClient(apiKey string) *Client {
 	}
 }
 
+// defaultWaitDeadline caps measurement polling so stuck measurements cannot hang forever.
+var defaultWaitDeadline = 2 * time.Minute
+
+// RateLimitError is returned when creating a measurement hits HTTP 429.
+type RateLimitError struct {
+	Reset time.Duration
+}
+
+func (e *RateLimitError) Error() string {
+	if e.Reset > 0 {
+		return fmt.Sprintf("rate limited by GlobalPing API (resets in %s); pass --api-key for higher limits", e.Reset.Round(time.Second))
+	}
+	return "rate limited by GlobalPing API; pass --api-key for higher limits"
+}
+
+func parseRateLimitReset(h http.Header) time.Duration {
+	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+		if t, err := http.ParseTime(v); err == nil {
+			if d := time.Until(t); d > 0 {
+				return d
+			}
+		}
+	}
+	if v := strings.TrimSpace(h.Get("X-RateLimit-Reset")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			if n > 1_000_000_000 {
+				if d := time.Until(time.Unix(n, 0)); d > 0 {
+					return d
+				}
+			} else {
+				return time.Duration(n) * time.Second
+			}
+		}
+	}
+	return 0
+}
+
+func waitFor[T any](ctx context.Context, poll time.Duration, get func(context.Context) (T, bool, error)) (T, error) {
+	var zero T
+	ctx, cancel := context.WithTimeout(ctx, defaultWaitDeadline)
+	defer cancel()
+
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		result, done, err := get(ctx)
+		if err != nil {
+			return zero, err
+		}
+		if done {
+			return result, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// SetBaseURL overrides the API base URL (used in tests).
+func (c *Client) SetBaseURL(url string) {
+	c.baseURL = url
+}
+
 // SetRetryCallback sets a callback to be called when retrying after rate limit.
 func (c *Client) SetRetryCallback(cb RetryCallback) {
 	c.retryCallback = cb
@@ -85,6 +156,9 @@ func (c *Client) CreateMeasurement(ctx context.Context, req *MeasurementRequest)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, &RateLimitError{Reset: parseRateLimitReset(resp.Header)}
+	}
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
@@ -186,26 +260,13 @@ func isRateLimitError(err error) bool {
 
 // WaitForMeasurement polls until the measurement is complete.
 func (c *Client) WaitForMeasurement(ctx context.Context, id string) (*MeasurementResult, error) {
-	ticker := time.NewTicker(c.pollInterval)
-	defer ticker.Stop()
-
-	for {
+	return waitFor(ctx, c.pollInterval, func(ctx context.Context) (*MeasurementResult, bool, error) {
 		result, err := c.GetMeasurement(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-
-		if result.Status.IsComplete() {
-			return result, nil
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-			// Continue polling
-		}
-	}
+		return result, result.Status.IsComplete(), nil
+	})
 }
 
 // RunMeasurement creates a measurement and waits for completion.
@@ -276,10 +337,11 @@ func filterProbes(probes []Probe, filter *ProbeFilter) []Probe {
 	return result
 }
 
-// containsTag checks if a tag list contains a specific tag (case-insensitive).
+// containsTag checks if a tag list matches as a case-insensitive substring.
 func containsTag(tags []string, tag string) bool {
+	needle := strings.ToLower(tag)
 	for _, t := range tags {
-		if strings.EqualFold(t, tag) {
+		if strings.Contains(strings.ToLower(t), needle) {
 			return true
 		}
 	}
@@ -366,26 +428,13 @@ func (c *Client) getMTRMeasurementOnce(ctx context.Context, id string) (*MTRMeas
 
 // WaitForMTRMeasurement polls until the MTR measurement is complete.
 func (c *Client) WaitForMTRMeasurement(ctx context.Context, id string) (*MTRMeasurementResult, error) {
-	ticker := time.NewTicker(c.pollInterval)
-	defer ticker.Stop()
-
-	for {
+	return waitFor(ctx, c.pollInterval, func(ctx context.Context) (*MTRMeasurementResult, bool, error) {
 		result, err := c.GetMTRMeasurement(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-
-		if result.Status.IsComplete() {
-			return result, nil
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-			// Continue polling
-		}
-	}
+		return result, result.Status.IsComplete(), nil
+	})
 }
 
 // RunMTRMeasurement creates an MTR measurement and waits for completion.
@@ -456,23 +505,13 @@ func (c *Client) getPingMeasurementOnce(ctx context.Context, id string) (*PingMe
 
 // WaitForPingMeasurement polls until the ping measurement is complete.
 func (c *Client) WaitForPingMeasurement(ctx context.Context, id string) (*PingMeasurementResult, error) {
-	ticker := time.NewTicker(c.pollInterval)
-	defer ticker.Stop()
-
-	for {
+	return waitFor(ctx, c.pollInterval, func(ctx context.Context) (*PingMeasurementResult, bool, error) {
 		result, err := c.GetPingMeasurement(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if result.Status.IsComplete() {
-			return result, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-		}
-	}
+		return result, result.Status.IsComplete(), nil
+	})
 }
 
 // RunPingMeasurement creates a ping measurement and waits for completion.
@@ -541,23 +580,13 @@ func (c *Client) getDNSMeasurementOnce(ctx context.Context, id string) (*DNSMeas
 
 // WaitForDNSMeasurement polls until the DNS measurement is complete.
 func (c *Client) WaitForDNSMeasurement(ctx context.Context, id string) (*DNSMeasurementResult, error) {
-	ticker := time.NewTicker(c.pollInterval)
-	defer ticker.Stop()
-
-	for {
+	return waitFor(ctx, c.pollInterval, func(ctx context.Context) (*DNSMeasurementResult, bool, error) {
 		result, err := c.GetDNSMeasurement(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if result.Status.IsComplete() {
-			return result, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-		}
-	}
+		return result, result.Status.IsComplete(), nil
+	})
 }
 
 // RunDNSMeasurement creates a DNS measurement and waits for completion.

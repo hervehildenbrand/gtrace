@@ -135,15 +135,52 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 			if !validProtocols[cfg.Protocol] {
 				return fmt.Errorf("invalid protocol %q: must be icmp, udp, or tcp", cfg.Protocol)
 			}
+			if !cmd.Flags().Changed("port") {
+				cfg.Port = trace.DefaultPort(trace.Protocol(cfg.Protocol))
+			}
 
 			// --compare requires --from
 			if cfg.Compare && cfg.From == "" {
 				return fmt.Errorf("--compare requires --from to specify remote location")
 			}
 
-			// Validate --from location count
+			// --monitor only supports single local target
+			if cfg.Monitor {
+				switch {
+				case cfg.From != "":
+					return fmt.Errorf("--monitor cannot be combined with --from")
+				case cfg.Compare:
+					return fmt.Errorf("--monitor cannot be combined with --compare")
+				case cfg.NoLocal:
+					return fmt.Errorf("--monitor cannot be combined with --no-local")
+				}
+			}
+
+			// Multiple targets are only supported in local MTR split-pane mode
+			if len(args) > 1 {
+				switch {
+				case cfg.From != "":
+					return fmt.Errorf("multiple targets cannot be combined with --from")
+				case cfg.Simple:
+					return fmt.Errorf("multiple targets cannot be combined with --simple")
+				case cfg.Monitor:
+					return fmt.Errorf("multiple targets cannot be combined with --monitor")
+				case cfg.Output != "":
+					return fmt.Errorf("multiple targets cannot be combined with -o/--output")
+				}
+			}
+
+			// Validate --from location syntax and count
+			var locations []globalping.Location
 			if cfg.From != "" {
-				locations := globalping.ParseLocationStrings(cfg.From)
+				if cmd.Flags().Changed("max-hops") {
+					return fmt.Errorf("--max-hops is not supported with --from")
+				}
+				var err error
+				locations, err = globalping.ParseLocationStrings(cfg.From)
+				if err != nil {
+					return fmt.Errorf("invalid --from: %w", err)
+				}
 				if len(locations) > globalping.MaxLocations {
 					return fmt.Errorf("too many --from locations: %d (maximum %d)", len(locations), globalping.MaxLocations)
 				}
@@ -154,7 +191,6 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 				if cfg.From == "" {
 					return fmt.Errorf("--no-local requires --from to specify remote locations")
 				}
-				locations := globalping.ParseLocationStrings(cfg.From)
 				if len(locations) < 2 {
 					return fmt.Errorf("--no-local requires --from with at least 2 locations")
 				}
@@ -164,6 +200,16 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 			// -4 and -6 are mutually exclusive
 			if cfg.IPv4Only && cfg.IPv6Only {
 				return fmt.Errorf("-4/--ipv4 and -6/--ipv6 are mutually exclusive")
+			}
+
+			if cfg.From != "" {
+				measType := globalping.MeasurementTypeMTR
+				if cfg.Simple && !cfg.Compare && !cfg.Graph {
+					measType = globalping.MeasurementTypeTraceroute
+				}
+				if _, err := remoteMeasurementOptions(cmd, cfg, args[0], measType); err != nil {
+					return err
+				}
 			}
 
 			// --graph renders one-shot traces only
@@ -269,7 +315,7 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 
 	// Protocol flags
 	cmd.Flags().StringVar(&cfg.Protocol, "protocol", "icmp", "Protocol: icmp|udp|tcp")
-	cmd.Flags().IntVar(&cfg.Port, "port", 33434, "Port for TCP/UDP")
+	cmd.Flags().IntVar(&cfg.Port, "port", 33434, "Port for TCP/UDP (80 for TCP, 33434 for UDP)")
 	cmd.Flags().IntVar(&cfg.MaxHops, "max-hops", 30, "Maximum hops")
 	cmd.Flags().IntVar(&cfg.Packets, "packets", 3, "Packets per hop")
 	cmd.Flags().StringVar(&cfg.Timeout, "timeout", "500ms", "Per-hop timeout (MTR default: 500ms)")
@@ -339,12 +385,24 @@ func validateTraceConfig(cfg *Config) error {
 }
 
 // newGlobalPingClient creates a GlobalPing client with retry notification.
-func newGlobalPingClient(w io.Writer, apiKey string) *globalping.Client {
+var newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
 	client := globalping.NewClient(apiKey)
 	client.SetRetryCallback(func(attempt int, delay time.Duration) {
 		fmt.Fprintf(w, "Rate limited by GlobalPing API. Retrying in %v (attempt %d/3)...\n", delay, attempt)
 	})
 	return client
+}
+
+func remoteMeasurementOptions(cmd *cobra.Command, cfg Config, target string, measType globalping.MeasurementType) (globalping.MeasurementOptions, error) {
+	port := 0
+	if cmd.Flags().Changed("port") {
+		port = cfg.Port
+	}
+	packets := 0
+	if cmd.Flags().Changed("packets") {
+		packets = cfg.Packets
+	}
+	return globalping.BuildOptions(measType, target, cfg.Protocol, port, packets, getIPVersion(&cfg))
 }
 
 // runTrace executes the traceroute based on configuration.
@@ -824,17 +882,22 @@ func runGlobalPingTraceroute(ctx context.Context, cmd *cobra.Command, cfg *Confi
 	client := newGlobalPingClient(cmd.OutOrStdout(), cfg.APIKey)
 
 	// Parse locations
-	locations := globalping.ParseLocationStrings(cfg.From)
+	locations, err := globalping.ParseLocationStrings(cfg.From)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --from: %w", err)
+	}
+
+	opts, err := remoteMeasurementOptions(cmd, *cfg, cfg.Target, globalping.MeasurementTypeTraceroute)
+	if err != nil {
+		return nil, err
+	}
 
 	// Create measurement request
 	req := &globalping.MeasurementRequest{
-		Type:      globalping.MeasurementTypeTraceroute,
-		Target:    cfg.Target,
-		Locations: locations,
-		Options: globalping.MeasurementOptions{
-			Protocol:  strings.ToUpper(cfg.Protocol),
-			IPVersion: getIPVersion(cfg),
-		},
+		Type:              globalping.MeasurementTypeTraceroute,
+		Target:            cfg.Target,
+		Locations:         locations,
+		Options:           opts,
 		InProgressUpdates: true,
 	}
 
@@ -855,6 +918,10 @@ func runGlobalPingTraceroute(ctx context.Context, cmd *cobra.Command, cfg *Confi
 	measurement, err := client.WaitForMeasurement(ctx, resp.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get results: %w", err)
+	}
+
+	if len(measurement.Results) == 0 {
+		return nil, fmt.Errorf("no probe results")
 	}
 
 	// Create renderer
@@ -890,17 +957,22 @@ func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) (*ho
 	client := newGlobalPingClient(cmd.OutOrStdout(), cfg.APIKey)
 
 	// Parse locations
-	locations := globalping.ParseLocationStrings(cfg.From)
+	locations, err := globalping.ParseLocationStrings(cfg.From)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --from: %w", err)
+	}
+
+	opts, err := remoteMeasurementOptions(cmd, *cfg, cfg.Target, globalping.MeasurementTypeMTR)
+	if err != nil {
+		return nil, err
+	}
 
 	// Create MTR measurement request
 	req := &globalping.MeasurementRequest{
-		Type:      globalping.MeasurementTypeMTR,
-		Target:    cfg.Target,
-		Locations: locations,
-		Options: globalping.MeasurementOptions{
-			Protocol:  strings.ToUpper(cfg.Protocol),
-			IPVersion: getIPVersion(cfg),
-		},
+		Type:              globalping.MeasurementTypeMTR,
+		Target:            cfg.Target,
+		Locations:         locations,
+		Options:           opts,
 		InProgressUpdates: true,
 	}
 
@@ -921,6 +993,10 @@ func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) (*ho
 	measurement, err := client.WaitForMTRMeasurement(ctx, resp.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get results: %w", err)
+	}
+
+	if len(measurement.Results) == 0 {
+		return nil, fmt.Errorf("no probe results")
 	}
 
 	// Display MTR results from each probe
@@ -1034,7 +1110,7 @@ func runCompareMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			remoteResults, remoteErr = runGlobalPingTraceForCompare(ctx, cmd.OutOrStdout(), cfg)
+			remoteResults, remoteErr = runGlobalPingTraceForCompare(ctx, cmd, cfg)
 		}()
 	} else {
 		// Run both local and remote traces concurrently
@@ -1048,7 +1124,7 @@ func runCompareMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error 
 		}()
 		go func() {
 			defer wg.Done()
-			remoteResults, remoteErr = runGlobalPingTraceForCompare(ctx, cmd.OutOrStdout(), cfg)
+			remoteResults, remoteErr = runGlobalPingTraceForCompare(ctx, cmd, cfg)
 		}()
 	}
 
@@ -1103,7 +1179,7 @@ func runGraphMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 
 	if cfg.From != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "Tracing to %s from %s via GlobalPing...\n", cfg.Target, cfg.From)
-		results, err := runGlobalPingTraceForCompare(ctx, cmd.OutOrStdout(), cfg)
+		results, err := runGlobalPingTraceForCompare(ctx, cmd, cfg)
 		if err != nil {
 			if ctx.Err() != nil {
 				fmt.Fprintln(cmd.OutOrStdout(), "\nTrace interrupted")
@@ -1195,22 +1271,27 @@ func runLocalTraceForCompare(ctx context.Context, cfg *Config) (*hop.TraceResult
 
 // runGlobalPingTraceForCompare runs a GlobalPing trace for compare mode (returns all results).
 // Uses MTR instead of traceroute to get ASN data for richer output.
-func runGlobalPingTraceForCompare(ctx context.Context, w io.Writer, cfg *Config) ([]*hop.TraceResult, error) {
+func runGlobalPingTraceForCompare(ctx context.Context, cmd *cobra.Command, cfg *Config) ([]*hop.TraceResult, error) {
 	// Create client with retry notification
-	client := newGlobalPingClient(w, cfg.APIKey)
+	client := newGlobalPingClient(cmd.OutOrStdout(), cfg.APIKey)
 
 	// Parse locations
-	locations := globalping.ParseLocationStrings(cfg.From)
+	locations, err := globalping.ParseLocationStrings(cfg.From)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --from: %w", err)
+	}
+
+	opts, err := remoteMeasurementOptions(cmd, *cfg, cfg.Target, globalping.MeasurementTypeMTR)
+	if err != nil {
+		return nil, err
+	}
 
 	// Use MTR to get ASN data (traceroute doesn't include ASN)
 	req := &globalping.MeasurementRequest{
-		Type:      globalping.MeasurementTypeMTR,
-		Target:    cfg.Target,
-		Locations: locations,
-		Options: globalping.MeasurementOptions{
-			Protocol:  strings.ToUpper(cfg.Protocol),
-			IPVersion: getIPVersion(cfg),
-		},
+		Type:              globalping.MeasurementTypeMTR,
+		Target:            cfg.Target,
+		Locations:         locations,
+		Options:           opts,
 		InProgressUpdates: true,
 	}
 

@@ -93,69 +93,99 @@ type Location struct {
 	Limit     int    `json:"limit,omitempty"`     // Max probes from this location
 }
 
-// isStructuredLocation checks if a string uses the key:value structured syntax.
-// Returns true if the first segment before ':' is a known key.
-func isStructuredLocation(s string) bool {
-	idx := strings.Index(s, ":")
-	if idx < 0 {
-		return false
-	}
-	// Extract the key part (before first colon), handling comma-separated fields
-	// e.g. "city:Tokyo,asn:2497" - first key is "city"
-	firstPart := s[:idx]
-	// If there's a comma before the colon, it's not structured (e.g. "Paris, city:foo" won't hit here)
-	if strings.Contains(firstPart, ",") {
-		firstPart = firstPart[strings.LastIndex(firstPart, ",")+1:]
-	}
-	firstPart = strings.TrimSpace(firstPart)
-	return structuredKeys[strings.ToLower(firstPart)]
-}
-
 // ParseLocationString parses a location string into a Location.
 // Supports formats:
 //   - Plain: "Paris", "DE", "AS13335", "AWS+us-east-1" → Location{Magic: s}
-//   - Structured: "country:DE", "city:Tokyo,asn:2497" → Location{Country: "DE"}, etc.
+//   - Structured: "country:DE", "city:Tokyo,asn:AS2497" → Location{Country: "DE"}, etc.
 //   - Limit suffix: "country:US@3" → Location{Country: "US", Limit: 3}
-func ParseLocationString(s string) Location {
+func ParseLocationString(s string) (Location, error) {
 	s = strings.TrimSpace(s)
-	if !isStructuredLocation(s) {
-		return Location{Magic: s}
+	if s == "" {
+		return Location{}, errors.New("empty location")
+	}
+	if !strings.Contains(s, ":") {
+		return Location{Magic: s}, nil
 	}
 	return parseStructuredLocation(s)
 }
 
 // parseStructuredLocation parses "key:value,key:value[@limit]" syntax.
-func parseStructuredLocation(s string) Location {
+func parseStructuredLocation(s string) (Location, error) {
 	var loc Location
+	raw := s
 
 	// Check for @limit suffix
-	if idx := strings.LastIndex(s, "@"); idx > 0 {
-		limitStr := s[idx+1:]
-		if n, err := strconv.Atoi(limitStr); err == nil {
-			loc.Limit = n
+	if idx := strings.LastIndex(s, "@"); idx >= 0 {
+		limitStr := strings.TrimSpace(s[idx+1:])
+		n, err := strconv.Atoi(limitStr)
+		if idx == 0 || err != nil || n <= 0 {
+			return Location{}, fmt.Errorf("invalid limit %q in %q: expected positive integer", s[idx+1:], raw)
 		}
+		loc.Limit = n
 		s = s[:idx]
 	}
 
 	// Split on comma for multiple key:value pairs
 	pairs := strings.Split(s, ",")
+	hasStructured := false
+	hasPlain := false
 	for _, pair := range pairs {
 		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
 		idx := strings.Index(pair, ":")
 		if idx < 0 {
+			hasPlain = true
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(pair[:idx]))
+		if structuredKeys[key] {
+			hasStructured = true
+		}
+	}
+	if hasPlain && hasStructured {
+		return Location{}, fmt.Errorf("cannot mix magic and structured filters in %q; separate locations with ';'", raw)
+	}
+
+	seen := make(map[string]bool)
+	for _, pair := range pairs {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			return Location{}, fmt.Errorf("empty filter segment in %q", raw)
+		}
+		idx := strings.Index(pair, ":")
+		if idx < 0 {
+			return Location{}, fmt.Errorf("cannot mix magic and structured filters in %q; separate locations with ';'", raw)
+		}
+		key := strings.ToLower(strings.TrimSpace(pair[:idx]))
 		value := strings.TrimSpace(pair[idx+1:])
+		if !structuredKeys[key] {
+			return Location{}, fmt.Errorf("unknown location filter key %q in %q", key, raw)
+		}
+		if value == "" {
+			return Location{}, fmt.Errorf("empty value for location filter key %q in %q", key, raw)
+		}
+		if key != "tag" && seen[key] {
+			return Location{}, fmt.Errorf("duplicate location filter key %q in %q", key, raw)
+		}
+		seen[key] = true
+
 		switch key {
 		case "country":
 			loc.Country = value
 		case "city":
 			loc.City = value
 		case "asn":
-			if n, err := strconv.Atoi(value); err == nil {
-				loc.ASN = n
+			asnStr := value
+			if len(asnStr) >= 2 && strings.EqualFold(asnStr[:2], "AS") {
+				asnStr = asnStr[2:]
 			}
+			n, err := strconv.Atoi(asnStr)
+			if err != nil || n <= 0 {
+				return Location{}, fmt.Errorf("invalid ASN %q in %q: expected positive number", value, raw)
+			}
+			loc.ASN = n
 		case "network":
 			loc.Network = value
 		case "region":
@@ -165,41 +195,129 @@ func parseStructuredLocation(s string) Location {
 		}
 	}
 
-	return loc
+	return loc, nil
 }
 
 // ParseLocationStrings parses a list of locations separated by semicolons or commas.
 // Semicolons are used as the primary separator to avoid ambiguity with structured
 // syntax that uses commas internally (e.g. "city:Tokyo,asn:2497").
 // Plain comma-separated locations still work when no structured syntax is detected.
-func ParseLocationStrings(s string) []Location {
+func ParseLocationStrings(s string) ([]Location, error) {
 	// If semicolons are present, use them as separators
 	if strings.Contains(s, ";") {
 		return parseLocationsByDelimiter(s, ";")
 	}
 
-	// If any part looks structured (contains key:value), treat commas within
-	// structured expressions as field separators, not location separators.
-	// Heuristic: if the string contains a structured key followed by ':', parse as single location.
-	if isStructuredLocation(s) {
-		loc := ParseLocationString(s)
-		return []Location{loc}
+	// If ':' is present, parse as a single structured location (rejecting mixed magic/structured).
+	if strings.Contains(s, ":") {
+		loc, err := ParseLocationString(s)
+		if err != nil {
+			return nil, err
+		}
+		return []Location{loc}, nil
 	}
 
 	// Default: comma-separated plain locations
 	return parseLocationsByDelimiter(s, ",")
 }
 
-func parseLocationsByDelimiter(s, delim string) []Location {
+func parseLocationsByDelimiter(s, delim string) ([]Location, error) {
 	parts := strings.Split(s, delim)
 	locs := make([]Location, 0, len(parts))
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		if p != "" {
-			locs = append(locs, ParseLocationString(p))
+			loc, err := ParseLocationString(p)
+			if err != nil {
+				return nil, err
+			}
+			locs = append(locs, loc)
 		}
 	}
-	return locs
+	if len(locs) == 0 {
+		return nil, errors.New("empty location")
+	}
+	return locs, nil
+}
+
+func validateIPVersionForAddr(addr string, ipVersion int) (omit bool, err error) {
+	if ipVersion == 0 {
+		return true, nil
+	}
+	if ipVersion != 4 && ipVersion != 6 {
+		return false, fmt.Errorf("invalid IP version %d: must be 4 or 6", ipVersion)
+	}
+	if ip := net.ParseIP(addr); ip != nil {
+		actual := 6
+		if ip.To4() != nil {
+			actual = 4
+		}
+		if actual != ipVersion {
+			return false, fmt.Errorf("IP version %d conflicts with IPv%d address %q", ipVersion, actual, addr)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// BuildOptions constructs GlobalPing MeasurementOptions, validating port,
+// packets, and IP version compatibility with target.
+func BuildOptions(t MeasurementType, target, protocol string, port, packets, ipVersion int) (MeasurementOptions, error) {
+	opts := MeasurementOptions{}
+	proto := strings.ToUpper(strings.TrimSpace(protocol))
+	if proto != "" {
+		opts.Protocol = proto
+	}
+
+	if port < 0 || port > 65535 {
+		return MeasurementOptions{}, fmt.Errorf("invalid port %d: must be between 1 and 65535", port)
+	}
+	if port > 0 && (proto == "TCP" || proto == "UDP" || (proto == "" && t == MeasurementTypeDNS)) {
+		opts.Port = port
+	}
+
+	if packets < 0 {
+		return MeasurementOptions{}, fmt.Errorf("packets must be between 1 and 16 (got %d)", packets)
+	}
+	if packets > 0 {
+		switch t {
+		case MeasurementTypeMTR, MeasurementTypePing:
+			if packets > 16 {
+				return MeasurementOptions{}, fmt.Errorf("packets must be between 1 and 16 (got %d)", packets)
+			}
+			opts.Packets = packets
+		case MeasurementTypeTraceroute:
+			return MeasurementOptions{}, errors.New("packets is not supported for traceroute measurements")
+		default:
+			return MeasurementOptions{}, fmt.Errorf("packets is not supported for %s measurements", t)
+		}
+	}
+
+	omit, err := validateIPVersionForAddr(target, ipVersion)
+	if err != nil {
+		return MeasurementOptions{}, err
+	}
+	if !omit {
+		opts.IPVersion = ipVersion
+	}
+
+	return opts, nil
+}
+
+// SetDNSResolver sets opts.Resolver and omits IPVersion when resolver is a matching IP literal.
+func SetDNSResolver(opts *MeasurementOptions, resolver string, ipVersion int) error {
+	if resolver == "" {
+		return nil
+	}
+	omit, err := validateIPVersionForAddr(resolver, ipVersion)
+	if err != nil {
+		return err
+	}
+	opts.Resolver = resolver
+	if omit {
+		opts.IPVersion = 0
+	}
+	return nil
 }
 
 // MeasurementOptions contains options for the measurement.
@@ -369,17 +487,29 @@ func (th *TracerouteHop) ToHop(ttl int) *hop.Hop {
 	return h
 }
 
+func hopMatchesIP(h *hop.Hop, targetIP net.IP) bool {
+	if targetIP == nil {
+		return false
+	}
+	for _, p := range h.Probes {
+		if p.IP != nil && p.IP.Equal(targetIP) {
+			return true
+		}
+	}
+	return false
+}
+
 // ToTraceResult converts a ProbeResult to our internal TraceResult type.
 func (pr *ProbeResult) ToTraceResult(target string) *hop.TraceResult {
 	result := hop.NewTraceResult(target, pr.Result.ResolvedAddress)
 	result.Source = formatProbeLocation(&pr.Probe)
+	targetIP := net.ParseIP(pr.Result.ResolvedAddress)
 
 	for i, th := range pr.Result.Hops {
 		h := th.ToHop(i + 1)
 		result.AddHop(h)
 
-		// Check if we reached the target
-		if h.PrimaryIP() != nil && h.PrimaryIP().String() == pr.Result.ResolvedAddress {
+		if hopMatchesIP(h, targetIP) {
 			result.ReachedTarget = true
 		}
 	}
@@ -439,6 +569,65 @@ type MTRHop struct {
 	Resolvers []MTRHopResolver `json:"resolvers,omitempty"`
 }
 
+func addMTRStatsProbes(h *hop.Hop, ip net.IP, timings []HopTiming, stats MTRStats) {
+	drops := stats.Drop
+	if drops <= 0 {
+		received := max(len(timings), stats.Rcv)
+		if stats.Total > received {
+			drops = stats.Total - received
+		}
+	}
+
+	if len(timings) > 0 {
+		for _, t := range timings {
+			rtt := time.Duration(t.RTT * float64(time.Millisecond))
+			h.AddProbe(ip, rtt)
+		}
+		if drops > 0 && stats.Rcv > len(timings) {
+			avgRTT := time.Duration(stats.Avg * float64(time.Millisecond))
+			for range stats.Rcv - len(timings) {
+				h.AddProbe(ip, avgRTT)
+			}
+		}
+		for range drops {
+			h.AddTimeout()
+		}
+		return
+	}
+
+	if stats.Rcv > 0 {
+		rtt := time.Duration(stats.Avg * float64(time.Millisecond))
+		for range stats.Rcv {
+			h.AddProbe(ip, rtt)
+		}
+		for range drops {
+			h.AddTimeout()
+		}
+		return
+	}
+
+	if stats.Avg > 0 {
+		rtt := time.Duration(stats.Avg * float64(time.Millisecond))
+		h.AddProbe(ip, rtt)
+		if stats.Drop == 0 && drops == stats.Total && drops > 0 {
+			drops--
+		}
+		for range drops {
+			h.AddTimeout()
+		}
+		return
+	}
+
+	if stats.Total > 0 {
+		for range stats.Total {
+			h.AddTimeout()
+		}
+		return
+	}
+
+	h.AddTimeout()
+}
+
 // ToHop converts an MTRHop to our internal Hop type.
 func (mh *MTRHop) ToHop(ttl int) *hop.Hop {
 	h := hop.NewHop(ttl)
@@ -446,20 +635,7 @@ func (mh *MTRHop) ToHop(ttl int) *hop.Hop {
 	// Handle direct format (actual GlobalPing API response)
 	if mh.ResolvedAddress != "" {
 		ip := net.ParseIP(mh.ResolvedAddress)
-
-		// Add probes from timings
-		if len(mh.Timings) > 0 {
-			for _, t := range mh.Timings {
-				rtt := time.Duration(t.RTT * float64(time.Millisecond))
-				h.AddProbe(ip, rtt)
-			}
-		} else if mh.Stats.Avg > 0 {
-			// Fallback to stats average
-			rtt := time.Duration(mh.Stats.Avg * float64(time.Millisecond))
-			h.AddProbe(ip, rtt)
-		} else {
-			h.AddTimeout()
-		}
+		addMTRStatsProbes(h, ip, mh.Timings, mh.Stats)
 
 		// Set enrichment
 		var asn uint32
@@ -483,13 +659,7 @@ func (mh *MTRHop) ToHop(ttl int) *hop.Hop {
 
 	for _, r := range mh.Resolvers {
 		ip := net.ParseIP(r.Address)
-
-		if r.Stats.Avg > 0 {
-			rtt := time.Duration(r.Stats.Avg * float64(time.Millisecond))
-			h.AddProbe(ip, rtt)
-		} else {
-			h.AddTimeout()
-		}
+		addMTRStatsProbes(h, ip, nil, r.Stats)
 
 		if h.Enrichment.ASN == 0 && r.ASN > 0 {
 			h.SetEnrichment(hop.Enrichment{
@@ -521,13 +691,13 @@ type MTRProbeResult struct {
 func (pr *MTRProbeResult) ToTraceResult(target string) *hop.TraceResult {
 	result := hop.NewTraceResult(target, pr.Result.ResolvedAddress)
 	result.Source = formatProbeLocation(&pr.Probe)
+	targetIP := net.ParseIP(pr.Result.ResolvedAddress)
 
 	for i, mh := range pr.Result.Hops {
 		h := mh.ToHop(i + 1)
 		result.AddHop(h)
 
-		// Check if we reached the target
-		if h.PrimaryIP() != nil && h.PrimaryIP().String() == pr.Result.ResolvedAddress {
+		if hopMatchesIP(h, targetIP) {
 			result.ReachedTarget = true
 		}
 	}

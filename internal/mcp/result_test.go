@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"net"
 	"strings"
 	"testing"
@@ -145,15 +146,15 @@ func TestGlobalPingResult_JSON_ExportedTracePerProbe(t *testing.T) {
 
 	res := globalPingResult(results, "json", "table")
 
-	traces, ok := res.StructuredContent.([]*export.ExportedTrace)
+	wrapper, ok := res.StructuredContent.(*tracesWrapper)
 	if !ok {
-		t.Fatalf("structuredContent is %T, want []*export.ExportedTrace", res.StructuredContent)
+		t.Fatalf("structuredContent is %T, want *tracesWrapper", res.StructuredContent)
 	}
-	if len(traces) != 2 {
-		t.Fatalf("traces = %d, want 2", len(traces))
+	if len(wrapper.Traces) != 2 {
+		t.Fatalf("traces = %d, want 2", len(wrapper.Traces))
 	}
-	if traces[0].Source != "Paris, FR" || traces[1].Source != "Tokyo, JP" {
-		t.Errorf("sources = %q, %q; want probe locations", traces[0].Source, traces[1].Source)
+	if wrapper.Traces[0].Source != "Paris, FR" || wrapper.Traces[1].Source != "Tokyo, JP" {
+		t.Errorf("sources = %q, %q; want probe locations", wrapper.Traces[0].Source, wrapper.Traces[1].Source)
 	}
 }
 
@@ -192,18 +193,32 @@ func resultTestMTRStats() map[int]*display.HopStats {
 
 func TestMTRResult_TextDefault_MatchesFormatMTRStats(t *testing.T) {
 	stats := resultTestMTRStats()
+	meta := mtrMeta{
+		target:          "example.com",
+		targetIP:        net.ParseIP("8.8.8.8"),
+		completedCycles: 4,
+		requestedCycles: 4,
+		reached:         true,
+	}
 
-	res := mtrResult(stats, 4, "example.com", "text")
+	res := mtrResult(stats, meta, "text")
 
-	if got, want := resultText(t, res), formatMTRStats(stats, 4, "example.com"); got != want {
+	if got, want := resultText(t, res), formatMTRStats(stats, meta); got != want {
 		t.Errorf("text output changed:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }
 
 func TestMTRResult_JSON_HopStatsFields(t *testing.T) {
 	stats := resultTestMTRStats()
+	meta := mtrMeta{
+		target:          "example.com",
+		targetIP:        net.ParseIP("8.8.8.8"),
+		completedCycles: 4,
+		requestedCycles: 4,
+		reached:         true,
+	}
 
-	res := mtrResult(stats, 4, "example.com", "json")
+	res := mtrResult(stats, meta, "json")
 
 	report, ok := res.StructuredContent.(*mtrReport)
 	if !ok {
@@ -211,6 +226,9 @@ func TestMTRResult_JSON_HopStatsFields(t *testing.T) {
 	}
 	if report.Target != "example.com" || report.Cycles != 4 {
 		t.Errorf("target/cycles = %q/%d", report.Target, report.Cycles)
+	}
+	if !report.ReachedTarget || report.Truncated {
+		t.Errorf("reachedTarget/truncated = %v/%v, want true/false", report.ReachedTarget, report.Truncated)
 	}
 	if len(report.Hops) != 2 {
 		t.Fatalf("hops = %d, want 2 (trailing timeout hop trimmed)", len(report.Hops))
@@ -231,6 +249,84 @@ func TestMTRResult_JSON_HopStatsFields(t *testing.T) {
 	}
 }
 
+func TestMTRResult_ReportsReachability(t *testing.T) {
+	stats := make(map[int]*display.HopStats)
+	s1 := display.NewHopStats(1)
+	s1.AddProbe(net.ParseIP("192.168.1.1"), time.Millisecond)
+	stats[1] = s1
+
+	s2 := display.NewHopStats(2)
+	s2.AddTimeout()
+	stats[2] = s2
+
+	s3 := display.NewHopStats(3)
+	s3.AddTimeout()
+	stats[3] = s3
+
+	meta := mtrMeta{
+		target:          "192.0.2.1",
+		targetIP:        net.ParseIP("192.0.2.1"),
+		completedCycles: 2,
+		requestedCycles: 2,
+		reached:         false,
+	}
+
+	jsonRes := mtrResult(stats, meta, "json")
+	raw, err := json.Marshal(jsonRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"reachedTarget":false`) {
+		t.Errorf("JSON missing reachedTarget:false: %s", raw)
+	}
+	report, ok := jsonRes.StructuredContent.(*mtrReport)
+	if !ok {
+		t.Fatalf("structuredContent is %T, want *mtrReport", jsonRes.StructuredContent)
+	}
+	if len(report.Hops) != 3 {
+		t.Errorf("hops = %d, want 3 (silent hops preserved when target not reached)", len(report.Hops))
+	}
+
+	text := resultText(t, mtrResult(stats, meta, "text"))
+	if !strings.Contains(text, "Target not reached") {
+		t.Errorf("text missing 'Target not reached':\n%s", text)
+	}
+	if strings.Count(text, "???") != 2 {
+		t.Errorf("expected 2 silent hop rows in text:\n%s", text)
+	}
+}
+
+func TestMTRResult_Truncated(t *testing.T) {
+	stats := make(map[int]*display.HopStats)
+	s1 := display.NewHopStats(1)
+	s1.AddTimeout()
+	stats[1] = s1
+
+	meta := mtrMeta{
+		target:          "192.0.2.1",
+		targetIP:        net.ParseIP("192.0.2.1"),
+		completedCycles: 3,
+		requestedCycles: 10,
+		reached:         false,
+		truncated:       true,
+	}
+
+	jsonRes := mtrResult(stats, meta, "json")
+	raw, err := json.Marshal(jsonRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"truncated":true`) {
+		t.Errorf("JSON missing truncated:true: %s", raw)
+	}
+
+	text := resultText(t, mtrResult(stats, meta, "text"))
+	want := "Stopped after 45s: 3 of 10 cycles completed"
+	if !strings.Contains(text, want) {
+		t.Errorf("text missing %q:\n%s", want, text)
+	}
+}
+
 func TestPingResult_JSON_RawProbeResults(t *testing.T) {
 	avg := 12.5
 	results := []globalping.PingProbeResult{
@@ -242,12 +338,12 @@ func TestPingResult_JSON_RawProbeResults(t *testing.T) {
 
 	res := pingResult(results, "example.com", "json")
 
-	got, ok := res.StructuredContent.([]globalping.PingProbeResult)
+	wrapper, ok := res.StructuredContent.(*pingResultsWrapper)
 	if !ok {
-		t.Fatalf("structuredContent is %T, want []globalping.PingProbeResult", res.StructuredContent)
+		t.Fatalf("structuredContent is %T, want *pingResultsWrapper", res.StructuredContent)
 	}
-	if len(got) != 1 || got[0].Probe.City != "Paris" || *got[0].Result.Stats.Avg != 12.5 {
-		t.Errorf("payload = %+v", got)
+	if len(wrapper.Results) != 1 || wrapper.Results[0].Probe.City != "Paris" || *wrapper.Results[0].Result.Stats.Avg != 12.5 {
+		t.Errorf("payload = %+v", wrapper.Results)
 	}
 }
 
@@ -274,12 +370,12 @@ func TestDNSResult_JSON_RawProbeResults(t *testing.T) {
 
 	res := dnsResult(results, "example.com", false, "json")
 
-	got, ok := res.StructuredContent.([]globalping.DNSProbeResult)
+	wrapper, ok := res.StructuredContent.(*dnsResultsWrapper)
 	if !ok {
-		t.Fatalf("structuredContent is %T, want []globalping.DNSProbeResult", res.StructuredContent)
+		t.Fatalf("structuredContent is %T, want *dnsResultsWrapper", res.StructuredContent)
 	}
-	if len(got) != 1 || got[0].Result.Answers[0].Value != "93.184.216.34" {
-		t.Errorf("payload = %+v", got)
+	if len(wrapper.Results) != 1 || wrapper.Results[0].Result.Answers[0].Value != "93.184.216.34" {
+		t.Errorf("payload = %+v", wrapper.Results)
 	}
 }
 
@@ -300,12 +396,12 @@ func TestProbeListResult_JSON_RawProbes(t *testing.T) {
 
 	res := probeListResult(probes, "json")
 
-	got, ok := res.StructuredContent.([]globalping.Probe)
+	wrapper, ok := res.StructuredContent.(*probesWrapper)
 	if !ok {
-		t.Fatalf("structuredContent is %T, want []globalping.Probe", res.StructuredContent)
+		t.Fatalf("structuredContent is %T, want *probesWrapper", res.StructuredContent)
 	}
-	if len(got) != 1 || got[0].Location.City != "Paris" {
-		t.Errorf("payload = %+v", got)
+	if len(wrapper.Probes) != 1 || wrapper.Probes[0].Location.City != "Paris" {
+		t.Errorf("payload = %+v", wrapper.Probes)
 	}
 }
 
@@ -442,6 +538,96 @@ func TestListTools_ViewParamOnlyOnTraceTools(t *testing.T) {
 			}
 		} else if enum != nil {
 			t.Errorf("tool %s must not have a 'view' parameter", name)
+		}
+	}
+}
+
+func TestAllTools_JSONIsObject(t *testing.T) {
+	cases := []struct {
+		name    string
+		res     *mcplib.CallToolResult
+		wantKey string
+		wantArr bool
+	}{
+		{"traceroute", tracerouteResult(resultTestTrace(), "json", "table"), "", false},
+		{"mtr", mtrResult(resultTestMTRStats(), mtrMeta{target: "example.com", targetIP: net.ParseIP("8.8.8.8"), completedCycles: 4, requestedCycles: 4, reached: true}, "json"), "", false},
+		{"mtr_empty", mtrResult(map[int]*display.HopStats{}, mtrMeta{target: "example.com"}, "json"), "hops", true},
+		{"globalping", globalPingResult(resultTestGlobalPing(), "json", "table"), "traces", true},
+		{"globalping_empty", globalPingResult(nil, "json", "table"), "traces", true},
+		{"ping", pingResult([]globalping.PingProbeResult{{Probe: globalping.ProbeInfo{City: "Paris"}}}, "example.com", "json"), "results", true},
+		{"ping_empty", pingResult(nil, "example.com", "json"), "results", true},
+		{"dns", dnsResult([]globalping.DNSProbeResult{{Probe: globalping.ProbeInfo{City: "Tokyo"}}}, "example.com", false, "json"), "results", true},
+		{"dns_empty", dnsResult(nil, "example.com", false, "json"), "results", true},
+		{"list_probes", probeListResult([]globalping.Probe{{Location: globalping.ProbeLocation{City: "Paris"}}}, "json"), "probes", true},
+		{"list_probes_empty", probeListResult(nil, "json"), "probes", true},
+		{"asn_lookup", asnResult(&enrich.ASNResult{ASN: 15169, Name: "GOOGLE"}, "json"), "", false},
+		{"geo_lookup", geoResult(&enrich.GeoResult{City: "Mountain View", Country: "US"}, "json"), "", false},
+		{"reverse_dns", rdnsResult("8.8.8.8", "dns.google", "json"), "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.res.StructuredContent)
+			if err != nil {
+				t.Fatalf("marshal structuredContent: %v", err)
+			}
+			var decoded any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal structuredContent: %v", err)
+			}
+			obj, ok := decoded.(map[string]any)
+			if !ok {
+				t.Fatalf("structuredContent JSON is %T (%s), want JSON object", decoded, raw)
+			}
+			if tc.wantKey != "" {
+				val, exists := obj[tc.wantKey]
+				if !exists {
+					t.Fatalf("JSON object missing key %q: %s", tc.wantKey, raw)
+				}
+				if tc.wantArr {
+					if _, isArr := val.([]any); !isArr {
+						t.Errorf("key %q is %T (%s), want JSON array [] (not null)", tc.wantKey, val, raw)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestListTools_DocumentJSONWrapperKeys(t *testing.T) {
+	tools := allTools()
+
+	for name, key := range map[string]string{
+		"list_probes": `{"probes": [...]}`,
+		"globalping":  `{"traces": [...]}`,
+		"ping":        `{"results": [...]}`,
+		"dns":         `{"results": [...]}`,
+	} {
+		if desc := tools[name].Description; !strings.Contains(desc, key) {
+			t.Errorf("tool %s description missing wrapper key %s:\n%s", name, key, desc)
+		}
+	}
+
+	mtrDesc := tools["mtr"].Description
+	for _, want := range []string{"45s", "truncated=true", "reachedTarget"} {
+		if !strings.Contains(mtrDesc, want) {
+			t.Errorf("mtr description missing %q:\n%s", want, mtrDesc)
+		}
+	}
+
+	geoDesc := tools["geo_lookup"].Description
+	if !strings.Contains(geoDesc, "private") {
+		t.Errorf("geo_lookup description missing private-IP error note:\n%s", geoDesc)
+	}
+
+	for name, tool := range tools {
+		prop, ok := tool.InputSchema.Properties["format"].(map[string]any)
+		if !ok {
+			t.Fatalf("tool %s missing format property map", name)
+		}
+		desc, _ := prop["description"].(string)
+		if !strings.Contains(desc, "JSON object") {
+			t.Errorf("tool %s format description missing 'JSON object': %q", name, desc)
 		}
 	}
 }

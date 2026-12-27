@@ -2,21 +2,142 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
 	"github.com/hervehildenbrand/gtrace/internal/trace"
+	"github.com/hervehildenbrand/gtrace/pkg/hop"
 	"github.com/mark3labs/mcp-go/mcp"
+)
+
+const (
+	mtrBudget        = 45 * time.Second
+	mtrEnrichTimeout = 5 * time.Second
 )
 
 // handlers holds shared state for MCP tool handlers.
 type handlers struct {
-	apiKey string
+	apiKey              string
+	enricher            enrich.EnricherInterface
+	enricherOnce        sync.Once
+	mtrBudget           time.Duration
+	enrichTimeout       time.Duration
+	checkPrivileges     func() error
+	newLocalTracer      func(*trace.Config) (trace.Tracer, error)
+	geoLookup           func(context.Context, net.IP) (*enrich.GeoResult, error)
+	newGlobalPingClient func(string) *globalping.Client
+}
+
+func (h *handlers) getEnricher() enrich.EnricherInterface {
+	h.enricherOnce.Do(func() {
+		if h.enricher == nil {
+			h.enricher = enrich.NewEnricher()
+		}
+	})
+	return h.enricher
+}
+
+func (h *handlers) getMTRBudget() time.Duration {
+	if h.mtrBudget > 0 {
+		return h.mtrBudget
+	}
+	return mtrBudget
+}
+
+func (h *handlers) getEnrichTimeout() time.Duration {
+	if h.enrichTimeout > 0 {
+		return h.enrichTimeout
+	}
+	return mtrEnrichTimeout
+}
+
+func (h *handlers) privilegeCheck() error {
+	if h.checkPrivileges != nil {
+		return h.checkPrivileges()
+	}
+	return trace.CheckPrivileges()
+}
+
+func (h *handlers) createLocalTracer(cfg *trace.Config) (trace.Tracer, error) {
+	if h.newLocalTracer != nil {
+		return h.newLocalTracer(cfg)
+	}
+	return trace.NewLocalTracer(cfg)
+}
+
+func (h *handlers) lookupGeo(ctx context.Context, ip net.IP) (*enrich.GeoResult, error) {
+	if h.geoLookup != nil {
+		return h.geoLookup(ctx, ip)
+	}
+	return enrich.NewGeoLookup().Lookup(ctx, ip)
+}
+
+func (h *handlers) globalPingClient() *globalping.Client {
+	if h.newGlobalPingClient != nil {
+		return h.newGlobalPingClient(h.apiKey)
+	}
+	return globalping.NewClient(h.apiKey)
+}
+
+func validateIPVersion(req mcp.CallToolRequest) error {
+	if req.GetBool("ipv4", false) && req.GetBool("ipv6", false) {
+		return errors.New("ipv4 and ipv6 are mutually exclusive")
+	}
+	return nil
+}
+
+func applyPortArg(req mcp.CallToolRequest, cfg *trace.Config) {
+	if raw, ok := req.GetArguments()["port"]; ok && raw != nil {
+		cfg.Port = req.GetInt("port", 0)
+		return
+	}
+	cfg.Port = trace.DefaultPort(cfg.Protocol)
+}
+
+// tracerouteConfig builds and validates a trace.Config from MCP traceroute arguments.
+func tracerouteConfig(req mcp.CallToolRequest) (*trace.Config, error) {
+	cfg := trace.DefaultConfig()
+	cfg.PacketsPerHop = 3
+	cfg.ProbeSize = 64
+
+	if v := req.GetString("protocol", ""); v != "" {
+		cfg.Protocol = trace.Protocol(strings.ToLower(v))
+	}
+	applyPortArg(req, cfg)
+	if v := req.GetInt("max_hops", 0); v > 0 {
+		cfg.MaxHops = v
+	}
+	if v := req.GetString("timeout", ""); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid timeout: %v", err)
+		}
+		cfg.Timeout = d
+	}
+	if v := req.GetInt("packets", 0); v > 0 {
+		cfg.PacketsPerHop = v
+	}
+	cfg.DetectNAT = req.GetBool("detect_nat", false)
+	if v := req.GetInt("ecmp_flows", 0); v > 0 {
+		cfg.ECMPFlows = v
+	}
+	cfg.DiscoverMTU = req.GetBool("discover_mtu", false)
+	if v := req.GetInt("probe_size", 0); v > 0 {
+		cfg.ProbeSize = v
+	}
+	cfg.Decode = req.GetBool("decode", false)
+
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %v", err)
+	}
+	return cfg, nil
 }
 
 func (h *handlers) handleListProbes(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -43,7 +164,7 @@ func (h *handlers) handleListProbes(ctx context.Context, req mcp.CallToolRequest
 		limit = 20
 	}
 
-	client := globalping.NewClient(h.apiKey)
+	client := h.globalPingClient()
 	probes, err := client.ListProbes(ctx, filter)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to list probes: %v", err)), nil
@@ -62,43 +183,17 @@ func (h *handlers) handleTraceroute(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	if err := trace.CheckPrivileges(); err != nil {
+	if err := validateIPVersion(req); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	cfg, err := tracerouteConfig(req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	if err := h.privilegeCheck(); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("traceroute requires root privileges: %v", err)), nil
-	}
-
-	cfg := trace.DefaultConfig()
-
-	if v := req.GetString("protocol", ""); v != "" {
-		cfg.Protocol = trace.Protocol(strings.ToLower(v))
-	}
-	if v := req.GetInt("port", 0); v > 0 {
-		cfg.Port = v
-	}
-	if v := req.GetInt("max_hops", 0); v > 0 {
-		cfg.MaxHops = v
-	}
-	if v := req.GetString("timeout", ""); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("invalid timeout: %v", err)), nil
-		}
-		cfg.Timeout = d
-	}
-	if v := req.GetInt("packets", 0); v > 0 {
-		cfg.PacketsPerHop = v
-	}
-	cfg.DetectNAT = req.GetBool("detect_nat", false)
-	if v := req.GetInt("ecmp_flows", 0); v > 0 {
-		cfg.ECMPFlows = v
-	}
-	cfg.DiscoverMTU = req.GetBool("discover_mtu", false)
-	if v := req.GetInt("probe_size", 0); v > 0 {
-		cfg.ProbeSize = v
-	}
-	cfg.Decode = req.GetBool("decode", false)
-
-	if err := cfg.Validate(); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("invalid configuration: %v", err)), nil
 	}
 
 	af := getAddressFamily(req)
@@ -107,7 +202,7 @@ func (h *handlers) handleTraceroute(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(fmt.Sprintf("failed to resolve target: %v", err)), nil
 	}
 
-	tracer, err := trace.NewLocalTracer(cfg)
+	tracer, err := h.createLocalTracer(cfg)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to create tracer: %v", err)), nil
 	}
@@ -121,8 +216,7 @@ func (h *handlers) handleTraceroute(ctx context.Context, req mcp.CallToolRequest
 	result.TargetIP = targetIP.String()
 	result.Protocol = string(cfg.Protocol)
 
-	enricher := enrich.NewEnricher()
-	enricher.EnrichTrace(ctx, result)
+	h.getEnricher().EnrichTrace(ctx, result)
 
 	return tracerouteResult(result, req.GetString("format", "text"), req.GetString("view", "table")), nil
 }
@@ -133,7 +227,7 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	if err := trace.CheckPrivileges(); err != nil {
+	if err := h.privilegeCheck(); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("MTR requires root privileges: %v", err)), nil
 	}
 
@@ -143,9 +237,7 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 	if v := req.GetString("protocol", ""); v != "" {
 		cfg.Protocol = trace.Protocol(strings.ToLower(v))
 	}
-	if v := req.GetInt("port", 0); v > 0 {
-		cfg.Port = v
-	}
+	applyPortArg(req, cfg)
 	if v := req.GetInt("max_hops", 0); v > 0 {
 		cfg.MaxHops = v
 	}
@@ -184,7 +276,7 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(fmt.Sprintf("failed to resolve target: %v", err)), nil
 	}
 
-	tracer, err := trace.NewLocalTracer(cfg)
+	tracer, err := h.createLocalTracer(cfg)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to create tracer: %v", err)), nil
 	}
@@ -193,6 +285,7 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 	ct.Cycles = cycles
 	stats := make(map[int]*display.HopStats)
 	completedCycles := 0
+	reached := false
 
 	probeCallback := func(pr trace.ProbeResult) {
 		s, ok := stats[pr.TTL]
@@ -231,41 +324,113 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		}
 	}
 
-	cycleCallback := func(cycle int, reached bool) {
+	cycleCallback := func(cycle int, cycleReached bool) {
 		completedCycles = cycle
+		reached = cycleReached
 	}
 
-	err = ct.Run(ctx, targetIP, probeCallback, cycleCallback)
-	if err != nil && ctx.Err() == nil {
-		return mcp.NewToolResultError(fmt.Sprintf("MTR failed: %v", err)), nil
+	budget := h.getMTRBudget()
+	runCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	truncated := false
+	err = ct.Run(runCtx, targetIP, probeCallback, cycleCallback)
+	if err != nil {
+		if ctx.Err() != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("MTR cancelled: %v", ctx.Err())), nil
+		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			truncated = true
+		} else {
+			return mcp.NewToolResultError(fmt.Sprintf("MTR failed: %v", err)), nil
+		}
 	}
 
 	// Post-process: rate-limit detection and ECMP classification
 	updateMCPRateLimitFlags(stats)
 	updateMCPECMPClassification(stats)
 
-	// Enrich each hop's primary IP
-	enricher := enrich.NewEnricher()
+	// Enrich unique hop IPs concurrently using the shared enricher with a bounded timeout.
+	enrichCtx, enrichCancel := context.WithTimeout(ctx, h.getEnrichTimeout())
+	defer enrichCancel()
+	enrichMTRStats(enrichCtx, h.getEnricher(), stats)
+
+	meta := mtrMeta{
+		target:          target,
+		targetIP:        targetIP,
+		completedCycles: completedCycles,
+		requestedCycles: cycles,
+		reached:         reached,
+		truncated:       truncated,
+		budget:          budget,
+	}
+	return mtrResult(stats, meta, req.GetString("format", "text")), nil
+}
+
+// enrichMTRStats enriches unique primary and ECMP IPs concurrently, respecting ctx.
+func enrichMTRStats(ctx context.Context, enricher enrich.EnricherInterface, stats map[int]*display.HopStats) {
+	unique := make(map[string]net.IP)
 	for _, s := range stats {
-		ip := s.PrimaryIP()
-		if ip != nil {
-			e, enrichErr := enricher.EnrichIP(ctx, ip)
-			if enrichErr == nil && e != nil {
-				s.SetEnrichment(*e)
-			}
-			// Enrich ECMP IPs
-			if s.HasECMP() {
-				for _, ipInfo := range s.SortedIPs() {
-					ie, ieErr := enricher.EnrichIP(ctx, ipInfo.IP)
-					if ieErr == nil && ie != nil {
-						s.SetIPEnrichment(ipInfo.IP, *ie)
-					}
+		if ip := s.PrimaryIP(); ip != nil {
+			unique[ip.String()] = ip
+		}
+		if s.HasECMP() {
+			for _, ipInfo := range s.SortedIPs() {
+				if ipInfo.IP != nil {
+					unique[ipInfo.IP.String()] = ipInfo.IP
 				}
 			}
 		}
 	}
+	if len(unique) == 0 {
+		return
+	}
 
-	return mtrResult(stats, completedCycles, target, req.GetString("format", "text")), nil
+	results := make(map[string]hop.Enrichment, len(unique))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+
+	for key, ip := range unique {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(key string, ip net.IP) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			e, err := enricher.EnrichIP(ctx, ip)
+			if err == nil && e != nil {
+				mu.Lock()
+				results[key] = *e
+				mu.Unlock()
+			}
+		}(key, ip)
+	}
+	wg.Wait()
+
+	for _, s := range stats {
+		if ip := s.PrimaryIP(); ip != nil {
+			if e, ok := results[ip.String()]; ok {
+				s.SetEnrichment(e)
+			}
+		}
+		if s.HasECMP() {
+			for _, ipInfo := range s.SortedIPs() {
+				if ipInfo.IP == nil {
+					continue
+				}
+				if ie, ok := results[ipInfo.IP.String()]; ok {
+					s.SetIPEnrichment(ipInfo.IP, ie)
+				}
+			}
+		}
+	}
 }
 
 func (h *handlers) handleGlobalPing(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -279,24 +444,34 @@ func (h *handlers) handleGlobalPing(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	locations := globalping.ParseLocationStrings(from)
+	locations, err := globalping.ParseLocationStrings(from)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("invalid from location: %v", err)), nil
+	}
 	if len(locations) == 0 {
 		return mcp.NewToolResultError("no valid locations provided"), nil
 	}
 
-	opts := globalping.MeasurementOptions{}
-	if v := req.GetString("protocol", ""); v != "" {
-		opts.Protocol = strings.ToUpper(v)
+	if err := validateIPVersion(req); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
-	if v := req.GetInt("port", 0); v > 0 {
-		opts.Port = v
+
+	ipVersion := 0
+	if req.GetBool("ipv4", false) {
+		ipVersion = 4
+	} else if req.GetBool("ipv6", false) {
+		ipVersion = 6
 	}
-	ipv4 := req.GetBool("ipv4", false)
-	ipv6 := req.GetBool("ipv6", false)
-	if ipv4 {
-		opts.IPVersion = 4
-	} else if ipv6 {
-		opts.IPVersion = 6
+	opts, err := globalping.BuildOptions(
+		globalping.MeasurementTypeMTR,
+		target,
+		req.GetString("protocol", ""),
+		req.GetInt("port", 0),
+		0,
+		ipVersion,
+	)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	measReq := &globalping.MeasurementRequest{
@@ -310,7 +485,7 @@ func (h *handlers) handleGlobalPing(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(fmt.Sprintf("invalid request: %v", err)), nil
 	}
 
-	client := globalping.NewClient(h.apiKey)
+	client := h.globalPingClient()
 	result, err := client.RunMTRMeasurement(ctx, measReq)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("GlobalPing measurement failed: %v", err)), nil
@@ -350,28 +525,34 @@ func (h *handlers) handlePing(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	locations := globalping.ParseLocationStrings(from)
+	locations, err := globalping.ParseLocationStrings(from)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("invalid from location: %v", err)), nil
+	}
 	if len(locations) == 0 {
 		return mcp.NewToolResultError("no valid locations provided"), nil
 	}
 
-	opts := globalping.MeasurementOptions{}
-	if v := req.GetString("protocol", ""); v != "" {
-		opts.Protocol = strings.ToUpper(v)
+	if err := validateIPVersion(req); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
-	if v := req.GetInt("port", 0); v > 0 {
-		opts.Port = v
+
+	ipVersion := 0
+	if req.GetBool("ipv4", false) {
+		ipVersion = 4
+	} else if req.GetBool("ipv6", false) {
+		ipVersion = 6
 	}
-	if v := req.GetInt("packets", 0); v > 0 {
-		opts.Packets = v
-	}
-	// Only set IPVersion for hostname targets — API rejects it for IPs
-	if net.ParseIP(target) == nil {
-		if req.GetBool("ipv4", false) {
-			opts.IPVersion = 4
-		} else if req.GetBool("ipv6", false) {
-			opts.IPVersion = 6
-		}
+	opts, err := globalping.BuildOptions(
+		globalping.MeasurementTypePing,
+		target,
+		req.GetString("protocol", ""),
+		req.GetInt("port", 0),
+		req.GetInt("packets", 0),
+		ipVersion,
+	)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	measReq := &globalping.MeasurementRequest{
@@ -385,7 +566,7 @@ func (h *handlers) handlePing(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(fmt.Sprintf("invalid request: %v", err)), nil
 	}
 
-	client := globalping.NewClient(h.apiKey)
+	client := h.globalPingClient()
 	result, err := client.RunPingMeasurement(ctx, measReq)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("ping measurement failed: %v", err)), nil
@@ -405,34 +586,46 @@ func (h *handlers) handleDNS(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	locations := globalping.ParseLocationStrings(from)
+	locations, err := globalping.ParseLocationStrings(from)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("invalid from location: %v", err)), nil
+	}
 	if len(locations) == 0 {
 		return mcp.NewToolResultError("no valid locations provided"), nil
 	}
 
-	opts := globalping.MeasurementOptions{}
+	if err := validateIPVersion(req); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	ipVersion := 0
+	if req.GetBool("ipv4", false) {
+		ipVersion = 4
+	} else if req.GetBool("ipv6", false) {
+		ipVersion = 6
+	}
+	protocol := req.GetString("protocol", "")
+	if strings.TrimSpace(protocol) == "" {
+		protocol = "udp"
+	}
+	opts, err := globalping.BuildOptions(
+		globalping.MeasurementTypeDNS,
+		target,
+		protocol,
+		req.GetInt("port", 0),
+		0,
+		ipVersion,
+	)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	if v := req.GetString("query_type", ""); v != "" {
 		opts.Query = &globalping.DNSQuery{Type: strings.ToUpper(v)}
 	}
-	if v := req.GetString("resolver", ""); v != "" {
-		opts.Resolver = v
-	}
-	if v := req.GetString("protocol", ""); v != "" {
-		opts.Protocol = strings.ToUpper(v)
-	}
-	if v := req.GetInt("port", 0); v > 0 {
-		opts.Port = v
+	if err := globalping.SetDNSResolver(&opts, req.GetString("resolver", ""), ipVersion); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	opts.Trace = req.GetBool("trace", false)
-	// Only set IPVersion when resolver is not already an IP address
-	resolverIsIP := opts.Resolver != "" && net.ParseIP(opts.Resolver) != nil
-	if !resolverIsIP {
-		if req.GetBool("ipv4", false) {
-			opts.IPVersion = 4
-		} else if req.GetBool("ipv6", false) {
-			opts.IPVersion = 6
-		}
-	}
 
 	measReq := &globalping.MeasurementRequest{
 		Type:      globalping.MeasurementTypeDNS,
@@ -445,7 +638,7 @@ func (h *handlers) handleDNS(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(fmt.Sprintf("invalid request: %v", err)), nil
 	}
 
-	client := globalping.NewClient(h.apiKey)
+	client := h.globalPingClient()
 	result, err := client.RunDNSMeasurement(ctx, measReq)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("DNS measurement failed: %v", err)), nil
@@ -485,10 +678,16 @@ func (h *handlers) handleGeoLookup(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(fmt.Sprintf("invalid IP address: %s", ipStr)), nil
 	}
 
-	lookup := enrich.NewGeoLookup()
-	result, err := lookup.Lookup(ctx, ip)
+	if enrich.IsPrivateIP(ip) {
+		return mcp.NewToolResultError("no geolocation data for private IP"), nil
+	}
+
+	result, err := h.lookupGeo(ctx, ip)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("geo lookup failed: %v", err)), nil
+	}
+	if result == nil || result.IsEmpty() {
+		return mcp.NewToolResultError(fmt.Sprintf("no geolocation data found for %s", ipStr)), nil
 	}
 
 	return geoResult(result, req.GetString("format", "text")), nil

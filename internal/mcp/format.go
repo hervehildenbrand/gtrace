@@ -190,10 +190,10 @@ func formatHop(sb *strings.Builder, h *hop.Hop) {
 }
 
 // formatMTRStats formats MTR statistics as a text table.
-func formatMTRStats(stats map[int]*display.HopStats, cycles int, target string) string {
+func formatMTRStats(stats map[int]*display.HopStats, meta mtrMeta) string {
 	var sb strings.Builder
 
-	fmt.Fprintf(&sb, "MTR report to %s (%d cycles)\n", target, cycles)
+	fmt.Fprintf(&sb, "MTR report to %s (%d cycles)\n", meta.target, meta.completedCycles)
 	sb.WriteString(strings.Repeat("-", 90))
 	sb.WriteByte('\n')
 
@@ -203,14 +203,7 @@ func formatMTRStats(stats map[int]*display.HopStats, cycles int, target string) 
 	sb.WriteString(strings.Repeat("-", 90))
 	sb.WriteByte('\n')
 
-	// Find the last TTL that had any successful response.
-	// Trim trailing all-timeout hops (past the target).
-	maxTTL := 0
-	for ttl, s := range stats {
-		if s.Recv > 0 && ttl > maxTTL {
-			maxTTL = ttl
-		}
-	}
+	maxTTL := mtrMaxTTL(stats, meta)
 
 	for ttl := 1; ttl <= maxTTL; ttl++ {
 		s, ok := stats[ttl]
@@ -292,6 +285,18 @@ func formatMTRStats(stats map[int]*display.HopStats, cycles int, target string) 
 		}
 	}
 
+	if !meta.reached {
+		sb.WriteString("Target not reached\n")
+	}
+	if meta.truncated {
+		budget := meta.budget
+		if budget <= 0 {
+			budget = mtrBudget
+		}
+		fmt.Fprintf(&sb, "Stopped after %s: %d of %d cycles completed\n",
+			budget, meta.completedCycles, meta.requestedCycles)
+	}
+
 	return sb.String()
 }
 
@@ -342,6 +347,13 @@ func formatPingResults(results []globalping.PingProbeResult, target string) stri
 			pr.Probe.City, pr.Probe.Country, pr.Probe.ASN, pr.Probe.Network)
 
 		r := pr.Result
+		if r.Status != "" && r.Status != string(globalping.StatusFinished) {
+			fmt.Fprintf(&sb, "Status: %s\n", r.Status)
+			if r.RawOutput != "" {
+				fmt.Fprintf(&sb, "%s\n", strings.TrimSpace(r.RawOutput))
+			}
+			continue
+		}
 		if r.ResolvedHostname != "" && r.ResolvedHostname != r.ResolvedAddress {
 			fmt.Fprintf(&sb, "Target: %s (%s)\n", r.ResolvedAddress, r.ResolvedHostname)
 		} else if r.ResolvedAddress != "" {
@@ -385,6 +397,13 @@ func formatDNSResults(results []globalping.DNSProbeResult, target string, trace 
 			pr.Probe.City, pr.Probe.Country, pr.Probe.ASN, pr.Probe.Network)
 
 		r := pr.Result
+		if r.Status != "" && r.Status != string(globalping.StatusFinished) {
+			fmt.Fprintf(&sb, "Status: %s\n", r.Status)
+			if r.RawOutput != "" {
+				fmt.Fprintf(&sb, "%s\n", strings.TrimSpace(r.RawOutput))
+			}
+			continue
+		}
 
 		if trace && r.RawOutput != "" {
 			sb.WriteString(r.RawOutput)

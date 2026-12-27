@@ -46,6 +46,14 @@ type Config struct {
 	Decode        bool   // Extract transport header info from ICMP errors
 }
 
+// DefaultPort returns the default destination port for the given protocol.
+func DefaultPort(p Protocol) int {
+	if p == ProtocolTCP {
+		return 80
+	}
+	return 33434
+}
+
 // DefaultConfig returns the default traceroute configuration.
 // Uses MTR-style defaults: 1 packet per hop, 500ms timeout for faster response.
 func DefaultConfig() *Config {

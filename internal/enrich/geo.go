@@ -91,11 +91,14 @@ func (l *GeoLookup) Lookup(ctx context.Context, ip net.IP) (*GeoResult, error) {
 
 	// Fallback to ip-api.com
 	result, err := l.lookupAPI(ctx, ip)
-	if err == nil && result != nil && !result.IsEmpty() {
-		return result, nil
+	if err != nil {
+		return nil, err
+	}
+	if result == nil || result.IsEmpty() {
+		return &GeoResult{}, nil
 	}
 
-	return &GeoResult{}, nil
+	return result, nil
 }
 
 // geoAPIResponse represents the response from ip-api.com.
