@@ -153,13 +153,16 @@ sudo gtrace -6 google.com --compare --from Paris
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--interval` | Time between cycles | 1s |
-| `--cycles` | Number of cycles (0=infinite) | 0 |
+| `--cycles` | Number of cycles (0=infinite); exits after N cycles and prints the final table (rejected with `--simple`, `--monitor`, `--graph`, `--compare`, `--from`, or `-o`) | 0 |
 
-**Keyboard shortcuts in MTR mode:**
-- `p` - Pause/Resume
-- `r` - Reset statistics
-- `n` - Toggle DNS/IP display
+**Keyboard shortcuts in MTR mode (single-target and split-pane):**
+- `p` - Pause/Resume probing (shows `PAUSED`)
+- `r` - Reset statistics and cycle counter (keeps cached hostnames)
+- `n` - Cycle DNS / IP / Both display modes
+- `e` - Expand/collapse ECMP sub-rows
 - `q` - Quit
+
+MTR rows also display `[NAT]` when NAT is detected and `[MTU:N]` (`[MTU:N!]` for a PMTUD black hole) when per-hop MTU discovery is enabled.
 
 ### GlobalPing Integration
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
 	"github.com/spf13/cobra"
 )
@@ -100,15 +101,9 @@ Examples:
 				if len(p.Tags) > 0 {
 					tags = strings.Join(p.Tags, ", ")
 				}
-				cityStr := p.Location.City
-				if len(cityStr) > 20 {
-					cityStr = cityStr[:17] + "..."
-				}
-				networkStr := p.Location.Network
-				if len(networkStr) > 25 {
-					networkStr = networkStr[:22] + "..."
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "%-20s  %-4s  %8d  %-25s  %s\n",
+				cityStr := display.FitText(p.Location.City, 20)
+				networkStr := display.FitText(p.Location.Network, 25)
+				fmt.Fprintf(cmd.OutOrStdout(), "%s  %-4s  %8d  %s  %s\n",
 					cityStr,
 					p.Location.Country,
 					p.Location.ASN,

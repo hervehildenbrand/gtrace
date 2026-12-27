@@ -44,6 +44,9 @@ type HopStats struct {
 	FlowPaths         map[int]map[string]int   // flowID → IP string → hit count
 	ECMPClassified    string                   // "per_flow", "per_packet", "unknown", or ""
 	LastTransportInfo *hop.TransportInfo       // Last decoded transport header info
+	MTU               int                      // Discovered MTU at this hop
+	MTUBlackhole      bool                     // Hop silently drops oversized packets (no ICMP error)
+	NAT               bool                     // NAT detected at this hop
 }
 
 // NewHopStats creates a new HopStats for the given TTL.
@@ -194,10 +197,12 @@ func (s *HopStats) PrimaryIP() net.IP {
 	}
 	var bestIP string
 	var bestCount int
+	first := true
 	for ip, count := range s.IPCounts {
-		if count > bestCount {
+		if first || count > bestCount || (count == bestCount && ip < bestIP) {
 			bestCount = count
 			bestIP = ip
+			first = false
 		}
 	}
 	return net.ParseIP(bestIP)
@@ -210,6 +215,9 @@ func (s *HopStats) PrimaryEnrichment() hop.Enrichment {
 	if primary != nil {
 		if e, ok := s.IPEnrichments[primary.String()]; ok {
 			return e
+		}
+		if len(s.IPEnrichments) > 0 {
+			return hop.Enrichment{}
 		}
 	}
 	return s.Enrichment

@@ -2,10 +2,17 @@ package trace
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
+)
+
+const (
+	pausePollInterval    = 100 * time.Millisecond
+	maxConsecutiveErrors = 5
 )
 
 // ProbeResult represents a single probe result for continuous tracing.
@@ -20,6 +27,9 @@ type ProbeResult struct {
 	OriginalTTL   int
 	FlowID        int
 	TransportInfo *hop.TransportInfo
+	MTU           int
+	MTUBlackhole  bool
+	NAT           bool
 }
 
 // ProbeCallback is called for each probe result.
@@ -33,6 +43,8 @@ type ContinuousTracer struct {
 	config   *Config
 	tracer   Tracer
 	interval time.Duration
+	Cycles   int
+	Paused   *atomic.Bool
 }
 
 // NewContinuousTracer creates a new continuous tracer.
@@ -46,9 +58,12 @@ func NewContinuousTracer(cfg *Config, tracer Tracer, interval time.Duration) *Co
 
 // Run executes continuous traces to the target.
 // It calls probeCallback for each probe result and cycleCallback when each cycle completes.
-// The function returns when the context is cancelled.
+// It stops after Cycles successful cycles when Cycles > 0, returns immediately on a
+// first-cycle error, aborts after 5 consecutive errors following a prior success,
+// and otherwise returns when the context is cancelled.
 func (ct *ContinuousTracer) Run(ctx context.Context, target net.IP, probeCallback ProbeCallback, cycleCallback CycleCallback) error {
 	cycle := 0
+	consecutiveErrs := 0
 
 	for {
 		select {
@@ -57,7 +72,15 @@ func (ct *ContinuousTracer) Run(ctx context.Context, target net.IP, probeCallbac
 		default:
 		}
 
-		cycle++
+		if ct.Paused != nil && ct.Paused.Load() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(pausePollInterval):
+			}
+			continue
+		}
+
 		cycleStart := time.Now()
 
 		// Run a single trace
@@ -75,6 +98,9 @@ func (ct *ContinuousTracer) Run(ctx context.Context, target net.IP, probeCallbac
 					OriginalTTL:   p.OriginalTTL,
 					FlowID:        p.FlowID,
 					TransportInfo: p.TransportInfo,
+					MTU:           h.MTU,
+					MTUBlackhole:  h.MTUBlackhole,
+					NAT:           h.NAT,
 				}
 				if probeCallback != nil {
 					probeCallback(pr)
@@ -86,10 +112,23 @@ func (ct *ContinuousTracer) Run(ctx context.Context, target net.IP, probeCallbac
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-		} else if cycleCallback != nil {
-			// Notify cycle complete
-			reached := result != nil && result.ReachedTarget
-			cycleCallback(cycle, reached)
+			if cycle == 0 {
+				return err
+			}
+			consecutiveErrs++
+			if consecutiveErrs >= maxConsecutiveErrors {
+				return fmt.Errorf("trace failed %d consecutive times: %w", consecutiveErrs, err)
+			}
+		} else {
+			consecutiveErrs = 0
+			cycle++
+			if cycleCallback != nil {
+				reached := result != nil && result.ReachedTarget
+				cycleCallback(cycle, reached)
+			}
+			if ct.Cycles > 0 && cycle >= ct.Cycles {
+				return nil
+			}
 		}
 
 		// Wait for next cycle interval

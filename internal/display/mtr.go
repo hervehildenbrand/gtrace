@@ -1,11 +1,13 @@
 package display
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -27,6 +29,15 @@ type ProbeResultMsg struct {
 	OriginalTTL   int                // -1 = not set
 	FlowID        int                // ECMP flow identifier (0 = not tracked)
 	TransportInfo *hop.TransportInfo // Decoded transport header info (nil if --decode not used)
+	MTU           int                // Discovered MTU at this hop
+	MTUBlackhole  bool               // Hop silently drops oversized packets (no ICMP error)
+	NAT           bool               // NAT detected at this hop
+}
+
+// EnrichmentMsg delivers asynchronous enrichment data for a single IP.
+type EnrichmentMsg struct {
+	IP         string
+	Enrichment hop.Enrichment
 }
 
 // CycleCompleteMsg is sent when a trace cycle completes.
@@ -37,6 +48,12 @@ type CycleCompleteMsg struct {
 
 // TickMsg is sent periodically to refresh the display.
 type TickMsg struct{}
+
+// RunDoneMsg is sent when a tracer goroutine finishes.
+type RunDoneMsg struct {
+	TargetIndex int
+	Err         error
+}
 
 // DisplayMode controls how hosts are shown in the display.
 type DisplayMode int
@@ -52,23 +69,28 @@ const (
 
 // MTRModel is the Bubbletea model for the MTR-style continuous TUI.
 type MTRModel struct {
-	mu          sync.RWMutex
-	target      string
-	targetIP    string
-	stats       map[int]*HopStats // Keyed by TTL
-	maxTTL      int               // Highest TTL seen
-	cycles      int
-	running     bool
-	paused      bool
-	interval    time.Duration
-	startTime   time.Time
-	spinner     spinner.Model
-	width       int
-	height      int
-	displayMode DisplayMode // Toggle between hostname/IP display
-	showECMP    bool        // Toggle ECMP sub-row expansion
-	isIPv6      bool        // Track if target is IPv6 for column sizing
-	resetChan   chan<- struct{}
+	mu              sync.RWMutex
+	target          string
+	targetIP        string
+	stats           map[int]*HopStats         // Keyed by TTL
+	enrichments     map[string]hop.Enrichment // Cached enrichment per IP across resets
+	maxTTL          int                       // Highest TTL seen
+	cycles          int
+	cycleOffset     int
+	lastTracerCycle int
+	running         bool
+	paused          bool
+	pausedAtomic    *atomic.Bool
+	completed       bool
+	err             error
+	interval        time.Duration
+	startTime       time.Time
+	spinner         spinner.Model
+	width           int
+	height          int
+	displayMode     DisplayMode // Toggle between hostname/IP display
+	showECMP        bool        // Toggle ECMP sub-row expansion
+	isIPv6          bool        // Track if target is IPv6 for column sizing
 }
 
 // NewMTRModel creates a new MTR model.
@@ -84,6 +106,7 @@ func NewMTRModel(target, targetIP string) *MTRModel {
 		target:      target,
 		targetIP:    targetIP,
 		stats:       make(map[int]*HopStats),
+		enrichments: make(map[string]hop.Enrichment),
 		running:     true,
 		paused:      false,
 		interval:    time.Second,
@@ -105,26 +128,21 @@ func (m *MTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":
+			m.mu.Lock()
 			m.running = false
+			m.mu.Unlock()
 			return m, tea.Quit
 		case "p":
 			m.mu.Lock()
 			m.paused = !m.paused
+			if m.pausedAtomic != nil {
+				m.pausedAtomic.Store(m.paused)
+			}
 			m.mu.Unlock()
 		case "r":
 			m.mu.Lock()
-			m.stats = make(map[int]*HopStats)
-			m.maxTTL = 0
-			m.cycles = 0
-			m.startTime = time.Now()
-			resetChan := m.resetChan
+			m.resetLocked()
 			m.mu.Unlock()
-			if resetChan != nil {
-				select {
-				case resetChan <- struct{}{}:
-				default:
-				}
-			}
 		case "n":
 			// Toggle display mode (like real mtr)
 			m.mu.Lock()
@@ -143,12 +161,24 @@ func (m *MTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case ProbeResultMsg:
 		m.handleProbeResult(msg)
 
+	case EnrichmentMsg:
+		m.handleEnrichment(msg)
+
 	case CycleCompleteMsg:
 		m.mu.Lock()
-		m.cycles = msg.Cycle
+		m.applyCycleCompleteLocked(msg.Cycle)
 		m.updateRateLimitFlags()
 		m.updateECMPClassification()
 		m.mu.Unlock()
+
+	case RunDoneMsg:
+		m.mu.Lock()
+		wasRunning := m.running
+		m.running = false
+		m.err = msg.Err
+		m.completed = wasRunning && msg.Err == nil
+		m.mu.Unlock()
+		return m, tea.Quit
 
 	case TickMsg:
 		// Just refresh display
@@ -179,6 +209,15 @@ func (m *MTRModel) handleProbeResult(msg ProbeResultMsg) {
 		m.maxTTL = msg.TTL
 	}
 
+	// Update MTU and NAT even on timeout hops (EMSGSIZE can produce all-timeout hops with MTU set).
+	if msg.MTU > 0 {
+		stats.MTU = msg.MTU
+		stats.MTUBlackhole = msg.MTUBlackhole
+	}
+	if msg.NAT {
+		stats.NAT = true
+	}
+
 	// Record the probe result
 	if msg.Timeout {
 		stats.AddTimeout()
@@ -205,9 +244,15 @@ func (m *MTRModel) handleProbeResult(msg ProbeResultMsg) {
 			stats.FlowPaths[msg.FlowID][ipStr]++
 		}
 
-		// Update enrichment if provided (only on first response per IP)
-		if msg.Enrichment.ASN != 0 || msg.Enrichment.Hostname != "" {
-			stats.SetIPEnrichment(msg.IP, msg.Enrichment)
+		// Update enrichment if provided, or reuse cached enrichment (e.g. after reset).
+		if msg.IP != nil {
+			ipStr := msg.IP.String()
+			if msg.Enrichment != (hop.Enrichment{}) {
+				m.enrichments[ipStr] = msg.Enrichment
+				setHopIPEnrichment(stats, msg.IP, ipStr, msg.Enrichment)
+			} else if cached, ok := m.enrichments[ipStr]; ok {
+				setHopIPEnrichment(stats, msg.IP, ipStr, cached)
+			}
 		}
 
 		// Update MPLS labels
@@ -218,6 +263,35 @@ func (m *MTRModel) handleProbeResult(msg ProbeResultMsg) {
 		// Track transport info for decode display
 		if msg.TransportInfo != nil {
 			stats.LastTransportInfo = msg.TransportInfo
+		}
+	}
+}
+
+// setHopIPEnrichment records per-IP enrichment and only updates legacy Enrichment
+// for the hop's current primary IP so secondary IPs cannot clobber the primary row.
+func setHopIPEnrichment(s *HopStats, ip net.IP, ipStr string, e hop.Enrichment) {
+	if s == nil || ip == nil {
+		return
+	}
+	s.IPEnrichments[ipStr] = e
+	if primary := s.PrimaryIP(); primary != nil && primary.Equal(ip) {
+		s.Enrichment = e
+	}
+}
+
+// handleEnrichment caches enrichment for an IP and applies it to matching hop stats.
+func (m *MTRModel) handleEnrichment(msg EnrichmentMsg) {
+	if msg.IP == "" || msg.Enrichment == (hop.Enrichment{}) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.enrichments[msg.IP] = msg.Enrichment
+	ip := net.ParseIP(msg.IP)
+	for _, s := range m.stats {
+		if _, seen := s.IPCounts[msg.IP]; seen {
+			setHopIPEnrichment(s, ip, msg.IP, msg.Enrichment)
 		}
 	}
 }
@@ -291,29 +365,31 @@ func (m *MTRModel) View() string {
 	b.WriteString("\n")
 	b.WriteString(strings.Repeat("─", lineWidth))
 	b.WriteString("\n")
-	b.WriteString(m.renderStatusBar())
+	b.WriteString(m.renderStatusBar(orderedStats))
 
-	// Help
-	b.WriteString("\n")
-	if m.paused {
-		b.WriteString(timeoutStyle.Render("PAUSED"))
-		b.WriteString(" | ")
-	} else {
-		b.WriteString(m.spinner.View())
-		b.WriteString(" ")
-	}
+	if m.running {
+		// Help
+		b.WriteString("\n")
+		if m.paused {
+			b.WriteString(timeoutStyle.Render("PAUSED"))
+			b.WriteString(" | ")
+		} else {
+			b.WriteString(m.spinner.View())
+			b.WriteString(" ")
+		}
 
-	// Show display mode indicator
-	modeStr := ""
-	switch m.displayMode {
-	case DisplayModeHostname:
-		modeStr = "[DNS]"
-	case DisplayModeIP:
-		modeStr = "[IP]"
-	case DisplayModeBoth:
-		modeStr = "[Both]"
+		// Show display mode indicator
+		modeStr := ""
+		switch m.displayMode {
+		case DisplayModeHostname:
+			modeStr = "[DNS]"
+		case DisplayModeIP:
+			modeStr = "[IP]"
+		case DisplayModeBoth:
+			modeStr = "[Both]"
+		}
+		b.WriteString(fmt.Sprintf("%s Press 'e' expand ECMP, 'n' DNS/IP, 'p' pause, 'r' reset, 'q' quit", modeStr))
 	}
-	b.WriteString(fmt.Sprintf("%s Press 'e' expand ECMP, 'n' DNS/IP, 'p' pause, 'r' reset, 'q' quit", modeStr))
 
 	return b.String()
 }
@@ -433,6 +509,22 @@ func (m *MTRModel) formatStatsRow(stats *HopStats) string {
 		b.WriteString(mplsStyle.Render("[MPLS]"))
 	}
 
+	// NAT indicator
+	if stats.NAT {
+		b.WriteString(" ")
+		b.WriteString(timeoutStyle.Render("[NAT]"))
+	}
+
+	// MTU indicator ("!" marks a PMTUD black hole)
+	if stats.MTU > 0 {
+		marker := fmt.Sprintf("[MTU:%d]", stats.MTU)
+		if stats.MTUBlackhole {
+			marker = fmt.Sprintf("[MTU:%d!]", stats.MTU)
+		}
+		b.WriteString(" ")
+		b.WriteString(mtuStyle.Render(marker))
+	}
+
 	// Decode indicators (transport header info)
 	if stats.LastTransportInfo != nil {
 		ti := stats.LastTransportInfo
@@ -488,8 +580,8 @@ func (m *MTRModel) formatHostColumn(stats *HopStats) string {
 		// Hostname first (or IP if no hostname)
 		if hostname != "" {
 			displayHost := hostname
-			if len(displayHost) > maxHostnameLen {
-				displayHost = displayHost[:maxHostnameLen-3] + "..."
+			if lipgloss.Width(displayHost) > maxHostnameLen {
+				displayHost = FitText(displayHost, maxHostnameLen)
 			}
 			plainParts = append(plainParts, displayHost)
 			styledParts = append(styledParts, hostnameStyle.Render(displayHost))
@@ -532,8 +624,8 @@ func (m *MTRModel) formatHostColumn(stats *HopStats) string {
 		// Hostname in parentheses (truncated)
 		if hostname != "" {
 			displayHost := hostname
-			if len(displayHost) > 20 {
-				displayHost = displayHost[:17] + "..."
+			if lipgloss.Width(displayHost) > 20 {
+				displayHost = FitText(displayHost, 20)
 			}
 			hostStr := "(" + displayHost + ")"
 			plainParts = append(plainParts, hostStr)
@@ -556,15 +648,13 @@ func (m *MTRModel) formatHostColumn(stats *HopStats) string {
 		styledParts = append(styledParts, asnStyle.Render(ecmpStr))
 	}
 
-	// Calculate plain text length (with spaces between parts)
+	// Calculate plain text display width (with spaces between parts)
 	plainText := strings.Join(plainParts, " ")
-	plainLen := len(plainText)
+	plainLen := lipgloss.Width(plainText)
 
 	// Truncate if too long
 	if plainLen > colWidth {
-		// Rebuild with truncation
-		truncated := plainText[:colWidth-3] + "..."
-		return hopStyle.Render(truncated)
+		return hopStyle.Render(FitText(plainText, colWidth))
 	}
 
 	// Build styled output with padding
@@ -661,17 +751,17 @@ func (m *MTRModel) renderSparkline(rtts []time.Duration) string {
 	return rttStyle.Render(b.String())
 }
 
-// renderStatusBar renders the status bar.
-func (m *MTRModel) renderStatusBar() string {
+// renderStatusBar renders the status bar for visible hops.
+func (m *MTRModel) renderStatusBar(orderedStats []*HopStats) string {
 	parts := []string{
 		fmt.Sprintf("Cycles: %d", m.cycles),
-		fmt.Sprintf("Hops: %d", len(m.stats)),
+		fmt.Sprintf("Hops: %d", len(orderedStats)),
 	}
 
-	// Check for MPLS and ECMP
+	// Check for MPLS and ECMP on visible hops only
 	hasMPLS := false
 	hasECMP := false
-	for _, stats := range m.stats {
+	for _, stats := range orderedStats {
 		if len(stats.MPLS) > 0 {
 			hasMPLS = true
 		}
@@ -695,24 +785,34 @@ func (m *MTRModel) renderStatusBar() string {
 	return statusStyle.Render(strings.Join(parts, " │ "))
 }
 
-// updateRateLimitFlags recalculates rate-limit detection for all hops. Must be called with lock held.
+// updateRateLimitFlags recalculates rate-limit detection for visible hops. Must be called with lock held.
 func (m *MTRModel) updateRateLimitFlags() {
-	// Find the max TTL with responses
+	limit := TargetTTL(m.stats, net.ParseIP(m.targetIP))
+
+	// Find the max visible TTL with responses
 	maxTTL := 0
 	for ttl, s := range m.stats {
+		if limit > 0 && ttl > limit {
+			s.RateLimited = false
+			continue
+		}
 		if s.Recv > 0 && ttl > maxTTL {
 			maxTTL = ttl
 		}
 	}
 
 	for ttl, s := range m.stats {
+		if limit > 0 && ttl > limit {
+			s.RateLimited = false
+			continue
+		}
 		loss := s.LossPercent()
 		if loss <= 10 {
 			s.RateLimited = false
 			continue
 		}
 
-		// Calculate average downstream loss
+		// Calculate average downstream loss across visible hops only
 		var downstreamLoss float64
 		var count int
 		for t := ttl + 1; t <= maxTTL; t++ {
@@ -743,10 +843,31 @@ func (m *MTRModel) updateECMPClassification() {
 	}
 }
 
-// getOrderedStatsLocked returns stats ordered by TTL. Must be called with lock held.
+// TargetTTL returns the smallest TTL whose LastIP equals target, or 0 if none match.
+func TargetTTL(stats map[int]*HopStats, target net.IP) int {
+	if target == nil {
+		return 0
+	}
+	minTTL := 0
+	for ttl, s := range stats {
+		if s == nil || s.LastIP == nil || !s.LastIP.Equal(target) {
+			continue
+		}
+		if minTTL == 0 || ttl < minTTL {
+			minTTL = ttl
+		}
+	}
+	return minTTL
+}
+
+// getOrderedStatsLocked returns visible stats ordered by TTL. Must be called with lock held.
 func (m *MTRModel) getOrderedStatsLocked() []*HopStats {
+	limit := TargetTTL(m.stats, net.ParseIP(m.targetIP))
 	result := make([]*HopStats, 0, len(m.stats))
 	for _, stats := range m.stats {
+		if limit > 0 && stats.TTL > limit {
+			continue
+		}
 		result = append(result, stats)
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -776,35 +897,77 @@ func (m *MTRModel) IsPaused() bool {
 	return m.paused
 }
 
-// RunMTR runs the MTR TUI program.
-func RunMTR(target, targetIP string, resultChan <-chan ProbeResultMsg, cycleChan <-chan CycleCompleteMsg, doneChan <-chan struct{}, resetChan chan<- struct{}) error {
-	model := NewMTRModel(target, targetIP)
-	model.resetChan = resetChan
+// resetLocked clears hop stats and resets the displayed cycle count. Must be called with lock held.
+func (m *MTRModel) resetLocked() {
+	m.stats = make(map[int]*HopStats)
+	m.maxTTL = 0
+	m.cycleOffset = m.lastTracerCycle
+	m.cycles = 0
+	m.startTime = time.Now()
+}
 
-	p := tea.NewProgram(model)
+// applyCycleCompleteLocked updates the displayed cycle count relative to any reset offset. Must be called with lock held.
+func (m *MTRModel) applyCycleCompleteLocked(cycle int) {
+	if cycle <= 0 {
+		m.cycles++
+		return
+	}
+	if cycle <= m.cycleOffset {
+		m.cycleOffset = 0
+	}
+	m.lastTracerCycle = cycle
+	m.cycles = cycle - m.cycleOffset
+}
 
-	// Goroutine to receive results
-	go func() {
-		for {
-			select {
-			case result, ok := <-resultChan:
-				if !ok {
+// forwardEvents delivers messages from events to p until events closes or the returned stop function is called.
+func forwardEvents(p *tea.Program, events <-chan tea.Msg) func() {
+	done := make(chan struct{})
+	if events != nil {
+		go func() {
+			for {
+				select {
+				case msg, ok := <-events:
+					if !ok {
+						return
+					}
+					p.Send(msg)
+				case <-done:
 					return
 				}
-				p.Send(result)
-			case cycle, ok := <-cycleChan:
-				if !ok {
-					return
-				}
-				p.Send(cycle)
-			case <-doneChan:
-				return
 			}
-		}
-	}()
+		}()
+	}
+	return func() { close(done) }
+}
 
-	_, err := p.Run()
-	return err
+// RunMTR runs the MTR TUI program using a single ordered event channel and shared pause flag.
+func RunMTR(target, targetIP string, events <-chan tea.Msg, paused *atomic.Bool) (finalView string, err error) {
+	model := NewMTRModel(target, targetIP)
+	model.pausedAtomic = paused
+	if paused != nil {
+		model.paused = paused.Load()
+	}
+
+	p := tea.NewProgram(model, tea.WithAltScreen())
+	stopForward := forwardEvents(p, events)
+
+	finalModel, err := p.Run()
+	stopForward()
+
+	var runErr error
+	if fm, ok := finalModel.(*MTRModel); ok {
+		fm.mu.RLock()
+		completed := fm.completed
+		runErr = fm.err
+		fm.mu.RUnlock()
+		if completed {
+			finalView = fm.View()
+		}
+	}
+	if err != nil {
+		return finalView, err
+	}
+	return finalView, runErr
 }
 
 // classifyECMP determines whether ECMP load balancing is per-flow or per-packet.
@@ -832,4 +995,105 @@ func classifyECMP(flowPaths map[int]map[string]int) string {
 	}
 
 	return ""
+}
+
+const defaultEnrichWorkers = 8
+
+// EnrichmentPool performs deduplicated, bounded async IP lookups and emits EnrichmentMsg values.
+type EnrichmentPool struct {
+	ctx     context.Context
+	events  chan<- tea.Msg
+	lookup  func(context.Context, net.IP) hop.Enrichment
+	workers int
+
+	mu     sync.Mutex
+	seen   map[string]bool
+	queue  []net.IP
+	active int
+	closed bool
+	wg     sync.WaitGroup
+}
+
+// NewEnrichmentPool creates a bounded async enrichment worker pool.
+// If maxWorkers <= 0, it defaults to 8 concurrent workers.
+func NewEnrichmentPool(ctx context.Context, events chan<- tea.Msg, maxWorkers int, lookup func(context.Context, net.IP) hop.Enrichment) *EnrichmentPool {
+	if maxWorkers <= 0 {
+		maxWorkers = defaultEnrichWorkers
+	}
+	return &EnrichmentPool{
+		ctx:     ctx,
+		events:  events,
+		lookup:  lookup,
+		workers: maxWorkers,
+		seen:    make(map[string]bool),
+	}
+}
+
+// Enqueue schedules an asynchronous lookup for ip without blocking.
+// Each unique IP is looked up at most once.
+func (p *EnrichmentPool) Enqueue(ip net.IP) {
+	if p == nil || ip == nil || p.events == nil || p.lookup == nil || p.ctx.Err() != nil {
+		return
+	}
+	ipStr := ip.String()
+	ipCopy := append(net.IP(nil), ip...)
+
+	p.mu.Lock()
+	if p.closed || p.seen[ipStr] {
+		p.mu.Unlock()
+		return
+	}
+	p.seen[ipStr] = true
+	if p.active < p.workers {
+		p.active++
+		p.wg.Add(1)
+		p.mu.Unlock()
+		go p.worker(ipCopy)
+		return
+	}
+	p.queue = append(p.queue, ipCopy)
+	p.mu.Unlock()
+}
+
+// Wait stops accepting new IPs and blocks until all in-flight lookups complete.
+func (p *EnrichmentPool) Wait() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.wg.Wait()
+}
+
+func (p *EnrichmentPool) worker(ip net.IP) {
+	defer p.wg.Done()
+	for {
+		if p.ctx.Err() == nil {
+			e := p.lookup(p.ctx, ip)
+			if e != (hop.Enrichment{}) && p.ctx.Err() == nil {
+				select {
+				case p.events <- EnrichmentMsg{IP: ip.String(), Enrichment: e}:
+				case <-p.ctx.Done():
+				}
+			}
+		}
+
+		p.mu.Lock()
+		if len(p.queue) == 0 || p.ctx.Err() != nil {
+			if p.ctx.Err() != nil {
+				p.queue = nil
+			}
+			p.active--
+			p.mu.Unlock()
+			return
+		}
+		ip = p.queue[0]
+		p.queue[0] = nil
+		p.queue = p.queue[1:]
+		if len(p.queue) == 0 {
+			p.queue = nil
+		}
+		p.mu.Unlock()
+	}
 }

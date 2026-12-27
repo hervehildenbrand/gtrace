@@ -471,3 +471,45 @@ func TestHopStats_Reset_ClearsECMP(t *testing.T) {
 		t.Errorf("expected TTL 1 preserved after reset, got %d", stats.TTL)
 	}
 }
+
+func TestHopStats_TiedIPs_Stable(t *testing.T) {
+	stats := NewHopStats(3)
+	ip2 := net.ParseIP("192.0.2.2")
+	ip1 := net.ParseIP("192.0.2.1")
+	ip3 := net.ParseIP("192.0.2.3")
+
+	stats.AddProbe(ip2, 10*time.Millisecond)
+	stats.SetIPEnrichment(ip2, hop.Enrichment{ASN: 200, Hostname: "r2.example"})
+	stats.AddProbe(ip1, 10*time.Millisecond)
+	stats.SetIPEnrichment(ip1, hop.Enrichment{ASN: 100, Hostname: "r1.example"})
+	stats.AddProbe(ip3, 10*time.Millisecond)
+	stats.SetIPEnrichment(ip3, hop.Enrichment{ASN: 300, Hostname: "r3.example"})
+
+	for i := 0; i < 1000; i++ {
+		primary := stats.PrimaryIP()
+		if !primary.Equal(ip1) {
+			t.Fatalf("iteration %d: PrimaryIP() = %v, want %v", i, primary, ip1)
+		}
+		pe := stats.PrimaryEnrichment()
+		if pe.ASN != 100 || pe.Hostname != "r1.example" {
+			t.Fatalf("iteration %d: PrimaryEnrichment() = %+v, want AS100 r1.example", i, pe)
+		}
+	}
+
+	sorted := stats.SortedIPs()
+	if len(sorted) != 3 {
+		t.Fatalf("expected 3 unique IPs, got %d", len(sorted))
+	}
+	want := []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"}
+	seen := make(map[string]bool)
+	for i, info := range sorted {
+		ipStr := info.IP.String()
+		if seen[ipStr] {
+			t.Fatalf("duplicate IP %s in SortedIPs", ipStr)
+		}
+		seen[ipStr] = true
+		if ipStr != want[i] {
+			t.Errorf("SortedIPs()[%d] = %s, want %s", i, ipStr, want[i])
+		}
+	}
+}

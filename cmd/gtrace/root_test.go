@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -1107,5 +1109,53 @@ func TestRootCommand_ValidatesTraceConfigInDryRun(t *testing.T) {
 				t.Errorf("error = %v, want substring %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestRootCommand_RejectsInvalidCyclesCombinations(t *testing.T) {
+	sentinelPath := filepath.Join(t.TempDir(), "out.json")
+	const sentinelContent = "keep-me-unchanged"
+	if err := os.WriteFile(sentinelPath, []byte(sentinelContent), 0o600); err != nil {
+		t.Fatalf("failed to write sentinel file: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"negative cycles", []string{"example.com", "--cycles", "-1", "--dry-run"}, "--cycles"},
+		{"cycles with simple", []string{"example.com", "--cycles", "3", "--simple", "--dry-run"}, "--simple"},
+		{"cycles with monitor", []string{"example.com", "--cycles", "3", "--monitor", "--dry-run"}, "--monitor"},
+		{"cycles with graph", []string{"example.com", "--cycles", "3", "--graph", "--dry-run"}, "--graph"},
+		{"cycles with compare", []string{"example.com", "--cycles", "3", "--compare", "--from", "Paris", "--dry-run"}, "--compare"},
+		{"cycles with from", []string{"example.com", "--cycles", "3", "--from", "Paris", "--dry-run"}, "--from"},
+		{"cycles with output", []string{"example.com", "--cycles", "3", "-o", sentinelPath, "--dry-run"}, "-o"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewRootCmd("dev")
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(tt.args)
+
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected error for %v, got nil", tt.args)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %v, want substring %q", err, tt.want)
+			}
+		})
+	}
+
+	got, err := os.ReadFile(sentinelPath)
+	if err != nil {
+		t.Fatalf("failed to read sentinel file: %v", err)
+	}
+	if string(got) != sentinelContent {
+		t.Errorf("sentinel file content = %q, want %q", string(got), sentinelContent)
 	}
 }

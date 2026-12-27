@@ -10,9 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/internal/export"
@@ -169,6 +172,27 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 			}
 			if cfg.Graph && len(args) > 1 {
 				return fmt.Errorf("--graph supports a single target (got %d)", len(args))
+			}
+
+			// Validate --cycles bounds and mode combinations
+			if cfg.Cycles < 0 {
+				return fmt.Errorf("--cycles must be >= 0 (got %d)", cfg.Cycles)
+			}
+			if cfg.Cycles > 0 {
+				switch {
+				case cfg.Simple:
+					return fmt.Errorf("--cycles cannot be combined with --simple")
+				case cfg.Monitor:
+					return fmt.Errorf("--cycles cannot be combined with --monitor")
+				case cfg.Graph:
+					return fmt.Errorf("--cycles cannot be combined with --graph")
+				case cfg.Compare:
+					return fmt.Errorf("--cycles cannot be combined with --compare")
+				case cfg.From != "":
+					return fmt.Errorf("--cycles cannot be combined with --from")
+				case cfg.Output != "":
+					return fmt.Errorf("--cycles cannot be combined with -o/--output")
+				}
 			}
 
 			// Validate diagnostic flags
@@ -438,6 +462,38 @@ func runLocalTrace(ctx context.Context, cmd *cobra.Command, cfg *Config) (*hop.T
 	return runLocalTraceMTR(ctx, cmd, cfg, enricher, targetIP, timeout)
 }
 
+// newEnrichLookup wraps an enricher in a callback suitable for display.EnrichmentPool.
+func newEnrichLookup(enricher enrich.EnricherInterface) func(context.Context, net.IP) hop.Enrichment {
+	if enricher == nil {
+		return nil
+	}
+	return func(ctx context.Context, ip net.IP) hop.Enrichment {
+		e, err := enricher.EnrichIP(ctx, ip)
+		if err != nil || e == nil {
+			return hop.Enrichment{}
+		}
+		return *e
+	}
+}
+
+func probeResultToMsg(pr trace.ProbeResult) display.ProbeResultMsg {
+	return display.ProbeResultMsg{
+		TTL:           pr.TTL,
+		IP:            pr.IP,
+		RTT:           pr.RTT,
+		Timeout:       pr.Timeout,
+		MPLS:          pr.MPLS,
+		ICMPType:      pr.ICMPType,
+		ICMPCode:      pr.ICMPCode,
+		OriginalTTL:   pr.OriginalTTL,
+		FlowID:        pr.FlowID,
+		TransportInfo: pr.TransportInfo,
+		MTU:           pr.MTU,
+		MTUBlackhole:  pr.MTUBlackhole,
+		NAT:           pr.NAT,
+	}
+}
+
 // runLocalTraceMTR runs a continuous MTR-style trace with the TUI.
 func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enricher enrich.EnricherInterface, targetIP net.IP, timeout time.Duration) (*hop.TraceResult, error) {
 	// Parse interval
@@ -468,89 +524,66 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 
 	// Create continuous tracer
 	ct := trace.NewContinuousTracer(traceCfg, tracer, interval)
+	ct.Cycles = cfg.Cycles
+	var paused atomic.Bool
+	ct.Paused = &paused
 
-	// Create channels for TUI communication
-	resultChan := make(chan display.ProbeResultMsg, 100)
-	cycleChan := make(chan display.CycleCompleteMsg, 10)
-	doneChan := make(chan struct{})
-	resetChan := make(chan struct{}, 1)
+	mtrCtx, cancel := context.WithCancel(ctx)
+	events := make(chan tea.Msg, 128)
+	tuiDone := make(chan struct{})
+	tracerDone := make(chan struct{})
 
-	// Track enriched IPs to avoid re-enriching
-	enrichedIPs := make(map[string]bool)
-	var enrichMu sync.Mutex
+	// Bounded async enrichment pool (max 8 workers, one lookup per unique IP)
+	enrichPool := display.NewEnrichmentPool(mtrCtx, events, 8, newEnrichLookup(enricher))
 
 	// Run continuous tracer in background
 	go func() {
-		defer close(resultChan)
-		defer close(cycleChan)
+		defer close(tracerDone)
+		defer close(events)
 
 		probeCallback := func(pr trace.ProbeResult) {
-			// Drain reset signal if present
-			select {
-			case <-resetChan:
-				enrichMu.Lock()
-				enrichedIPs = make(map[string]bool)
-				enrichMu.Unlock()
-			default:
-			}
-
-			msg := display.ProbeResultMsg{
-				TTL:           pr.TTL,
-				IP:            pr.IP,
-				RTT:           pr.RTT,
-				Timeout:       pr.Timeout,
-				MPLS:          pr.MPLS,
-				ICMPType:      pr.ICMPType,
-				ICMPCode:      pr.ICMPCode,
-				OriginalTTL:   pr.OriginalTTL,
-				FlowID:        pr.FlowID,
-				TransportInfo: pr.TransportInfo,
-			}
-
-			// Enrich first occurrence of each IP
-			if pr.IP != nil && enricher != nil {
-				ipStr := pr.IP.String()
-				enrichMu.Lock()
-				needsEnrich := !enrichedIPs[ipStr]
-				if needsEnrich {
-					enrichedIPs[ipStr] = true
-				}
-				enrichMu.Unlock()
-
-				if needsEnrich {
-					// Create a temporary hop to get enrichment
-					h := hop.NewHop(pr.TTL)
-					h.AddProbe(pr.IP, pr.RTT)
-					enricher.EnrichHop(ctx, h)
-					msg.Enrichment = h.Enrichment
-				}
-			}
+			msg := probeResultToMsg(pr)
 
 			select {
-			case resultChan <- msg:
-			case <-ctx.Done():
+			case events <- msg:
+			case <-mtrCtx.Done():
+				return
+			}
+
+			if !pr.Timeout && pr.IP != nil {
+				enrichPool.Enqueue(pr.IP)
 			}
 		}
 
 		cycleCallback := func(cycle int, reached bool) {
 			select {
-			case cycleChan <- display.CycleCompleteMsg{Cycle: cycle, Reached: reached}:
-			case <-ctx.Done():
-			}
-
-			// Check if we've reached the cycle limit
-			if cfg.Cycles > 0 && cycle >= cfg.Cycles {
-				// Signal done via context cancellation
-				return
+			case events <- display.CycleCompleteMsg{Cycle: cycle, Reached: reached}:
+			case <-mtrCtx.Done():
 			}
 		}
 
-		ct.Run(ctx, targetIP, probeCallback, cycleCallback)
+		runErr := ct.Run(mtrCtx, targetIP, probeCallback, cycleCallback)
+		if runErr != nil {
+			cancel()
+		}
+		enrichPool.Wait()
+		select {
+		case events <- display.RunDoneMsg{TargetIndex: 0, Err: runErr}:
+		case <-tuiDone:
+		}
 	}()
 
-	// Run MTR TUI (blocks until user quits)
-	if err := display.RunMTR(cfg.Target, targetIP.String(), resultChan, cycleChan, doneChan, resetChan); err != nil {
-		return nil, fmt.Errorf("TUI error: %w", err)
+	// Run MTR TUI (blocks until user quits or tracer completes/errors)
+	finalView, err := display.RunMTR(cfg.Target, targetIP.String(), events, &paused)
+	close(tuiDone)
+	cancel()
+	<-tracerDone
+
+	if err != nil {
+		return nil, err
+	}
+	if finalView != "" {
+		fmt.Fprintln(cmd.OutOrStdout(), finalView)
 	}
 
 	// Return nil result for MTR mode (no single trace result)
@@ -601,96 +634,93 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 		tracers[i] = t
 	}
 
-	// Create channels
-	resultChans := make([]<-chan display.MultiProbeResultMsg, len(targets))
-	cycleChans := make([]<-chan display.MultiCycleCompleteMsg, len(targets))
-	doneChan := make(chan struct{})
+	// Single ordered event channel and shared pause flag
+	mtrCtx, cancel := context.WithCancel(ctx)
+	events := make(chan tea.Msg, 128)
+	tuiDone := make(chan struct{})
+	tracerDone := make(chan struct{})
+	var paused atomic.Bool
 
-	writableResultChans := make([]chan display.MultiProbeResultMsg, len(targets))
-	writableCycleChans := make([]chan display.MultiCycleCompleteMsg, len(targets))
-	for i := range targets {
-		rch := make(chan display.MultiProbeResultMsg, 100)
-		cch := make(chan display.MultiCycleCompleteMsg, 10)
-		writableResultChans[i] = rch
-		writableCycleChans[i] = cch
-		resultChans[i] = rch
-		cycleChans[i] = cch
-	}
-
-	// Track enriched IPs
-	enrichedIPs := make(map[string]bool)
-	var enrichMu sync.Mutex
+	// Bounded async enrichment pool (max 8 workers, one lookup per unique IP)
+	enrichPool := display.NewEnrichmentPool(mtrCtx, events, 8, newEnrichLookup(enricher))
 
 	// Create multi-tracer
 	mct := trace.NewMultiContinuousTracer(traceCfg, tracers, targets, interval)
+	mct.Cycles = cfg.Cycles
+	mct.Paused = &paused
 
 	// Run in background
 	go func() {
-		defer func() {
-			for i := range writableResultChans {
-				close(writableResultChans[i])
-				close(writableCycleChans[i])
-			}
-		}()
+		defer close(tracerDone)
+		defer close(events)
 
 		probeCallback := func(targetIndex int, pr trace.ProbeResult) {
 			msg := display.MultiProbeResultMsg{
 				TargetIndex: targetIndex,
-				Probe: display.ProbeResultMsg{
-					TTL:           pr.TTL,
-					IP:            pr.IP,
-					RTT:           pr.RTT,
-					Timeout:       pr.Timeout,
-					MPLS:          pr.MPLS,
-					ICMPType:      pr.ICMPType,
-					ICMPCode:      pr.ICMPCode,
-					OriginalTTL:   pr.OriginalTTL,
-					FlowID:        pr.FlowID,
-					TransportInfo: pr.TransportInfo,
-				},
-			}
-
-			// Enrich first occurrence
-			if pr.IP != nil && enricher != nil {
-				ipStr := pr.IP.String()
-				enrichMu.Lock()
-				needsEnrich := !enrichedIPs[ipStr]
-				if needsEnrich {
-					enrichedIPs[ipStr] = true
-				}
-				enrichMu.Unlock()
-
-				if needsEnrich {
-					h := hop.NewHop(pr.TTL)
-					h.AddProbe(pr.IP, pr.RTT)
-					enricher.EnrichHop(ctx, h)
-					msg.Probe.Enrichment = h.Enrichment
-				}
+				Probe:       probeResultToMsg(pr),
 			}
 
 			select {
-			case writableResultChans[targetIndex] <- msg:
-			case <-ctx.Done():
+			case events <- msg:
+			case <-mtrCtx.Done():
+				return
+			}
+
+			if !pr.Timeout && pr.IP != nil {
+				enrichPool.Enqueue(pr.IP)
 			}
 		}
 
 		cycleCallback := func(targetIndex int, cycle int, reached bool) {
 			select {
-			case writableCycleChans[targetIndex] <- display.MultiCycleCompleteMsg{
+			case events <- display.MultiCycleCompleteMsg{
 				TargetIndex: targetIndex,
 				Cycle:       cycle,
 				Reached:     reached,
 			}:
-			case <-ctx.Done():
+			case <-mtrCtx.Done():
 			}
 		}
 
-		mct.Run(ctx, probeCallback, cycleCallback)
+		var doneMu sync.Mutex
+		var completed []int
+		doneCallback := func(targetIndex int, err error) {
+			if err == nil {
+				doneMu.Lock()
+				completed = append(completed, targetIndex)
+				doneMu.Unlock()
+				return
+			}
+			select {
+			case events <- display.RunDoneMsg{TargetIndex: targetIndex, Err: err}:
+			case <-tuiDone:
+			}
+		}
+
+		mct.Run(mtrCtx, probeCallback, cycleCallback, doneCallback)
+		if len(completed) < len(targets) {
+			cancel()
+		}
+		enrichPool.Wait()
+		for _, targetIndex := range completed {
+			select {
+			case events <- display.RunDoneMsg{TargetIndex: targetIndex, Err: nil}:
+			case <-tuiDone:
+			}
+		}
 	}()
 
 	// Run split-pane TUI
-	if err := display.RunSplitMTR(targetNames, targetIPStrs, resultChans, cycleChans, doneChan); err != nil {
-		return nil, fmt.Errorf("TUI error: %w", err)
+	finalView, err := display.RunSplitMTR(targetNames, targetIPStrs, events, &paused)
+	close(tuiDone)
+	cancel()
+	<-tracerDone
+
+	if err != nil {
+		return nil, err
+	}
+	if finalView != "" {
+		fmt.Fprintln(cmd.OutOrStdout(), finalView)
 	}
 
 	return nil, nil
@@ -921,6 +951,19 @@ func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) (*ho
 	return lastResult, nil
 }
 
+// fitMTRHostLabel formats host + optional ASN tag within colWidth terminal cells.
+func fitMTRHostLabel(host string, asn uint32, colWidth int) string {
+	asnTag := ""
+	if asn > 0 {
+		asnTag = fmt.Sprintf(" [AS%d]", asn)
+	}
+	maxHost := colWidth - lipgloss.Width(asnTag)
+	if maxHost > 0 && lipgloss.Width(host) > maxHost {
+		host = display.FitText(host, maxHost)
+	}
+	return display.FitText(host+asnTag, colWidth)
+}
+
 // displayMTRHop displays a single MTR hop with statistics.
 func displayMTRHop(w io.Writer, ttl int, mh *globalping.MTRHop) {
 	// Handle direct format (actual GlobalPing API response)
@@ -930,22 +973,13 @@ func displayMTRHop(w io.Writer, ttl int, mh *globalping.MTRHop) {
 			host = mh.ResolvedHostname
 		}
 
-		// Build combined host + ASN label, truncating hostname to preserve ASN
-		const colWidth = 30
-		asnTag := ""
-		if len(mh.ASN) > 0 && mh.ASN[0] > 0 {
-			asnTag = fmt.Sprintf(" [AS%d]", mh.ASN[0])
+		var asn uint32
+		if len(mh.ASN) > 0 {
+			asn = mh.ASN[0]
 		}
-		maxHost := colWidth - len(asnTag)
-		if len(host) > maxHost {
-			host = host[:maxHost-3] + "..."
-		}
-		hostLabel := host + asnTag
-		if len(hostLabel) > colWidth {
-			hostLabel = hostLabel[:colWidth]
-		}
+		hostLabel := fitMTRHostLabel(host, asn, 30)
 
-		fmt.Fprintf(w, "%3d  %-30s  %5.1f%%  %5d  %5d  %7.1fms  %7.1fms  %7.1fms\n",
+		fmt.Fprintf(w, "%3d  %s  %5.1f%%  %5d  %5d  %7.1fms  %7.1fms  %7.1fms\n",
 			ttl, hostLabel,
 			mh.Stats.Loss,
 			mh.Stats.Total,
@@ -968,22 +1002,9 @@ func displayMTRHop(w io.Writer, ttl int, mh *globalping.MTRHop) {
 		if r.Hostname != "" && r.Hostname != r.Address {
 			host = r.Hostname
 		}
-		// Build combined host + ASN label, truncating hostname to preserve ASN
-		const colWidth = 30
-		asnTag := ""
-		if r.ASN > 0 {
-			asnTag = fmt.Sprintf(" [AS%d]", r.ASN)
-		}
-		maxHost := colWidth - len(asnTag)
-		if len(host) > maxHost {
-			host = host[:maxHost-3] + "..."
-		}
-		hostLabel := host + asnTag
-		if len(hostLabel) > colWidth {
-			hostLabel = hostLabel[:colWidth]
-		}
+		hostLabel := fitMTRHostLabel(host, r.ASN, 30)
 
-		fmt.Fprintf(w, "%3d  %-30s  %5.1f%%  %5d  %5d  %7.1fms  %7.1fms  %7.1fms\n",
+		fmt.Fprintf(w, "%3d  %s  %5.1f%%  %5d  %5d  %7.1fms  %7.1fms  %7.1fms\n",
 			ttl, hostLabel,
 			r.Stats.Loss,
 			r.Stats.Total,

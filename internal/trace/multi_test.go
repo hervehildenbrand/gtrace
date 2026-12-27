@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -81,7 +82,7 @@ func TestMultiContinuousTracer_RunsAllTargets(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 	defer cancel()
 
-	mct.Run(ctx, probeCallback, cycleCallback)
+	mct.Run(ctx, probeCallback, cycleCallback, nil)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -132,7 +133,7 @@ func TestMultiContinuousTracer_SingleTarget(t *testing.T) {
 		if targetIndex != 0 {
 			t.Errorf("expected targetIndex 0, got %d", targetIndex)
 		}
-	}, nil)
+	}, nil, nil)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -155,7 +156,7 @@ func TestMultiContinuousTracer_ContextCancellation(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		mct.Run(ctx, nil, nil)
+		mct.Run(ctx, nil, nil, nil)
 		close(done)
 	}()
 
@@ -169,5 +170,61 @@ func TestMultiContinuousTracer_ContextCancellation(t *testing.T) {
 		// OK
 	case <-time.After(2 * time.Second):
 		t.Fatal("MultiContinuousTracer did not stop after context cancellation")
+	}
+}
+
+type failingTracer struct {
+	err error
+}
+
+func (f *failingTracer) Trace(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
+	return nil, f.err
+}
+
+func TestMultiContinuousTracer_OneTargetFails(t *testing.T) {
+	wantErr := errors.New("route lookup failed")
+	targets := []net.IP{
+		net.ParseIP("192.0.2.1"),
+		net.ParseIP("192.0.2.2"),
+	}
+	tracers := []Tracer{
+		&failingTracer{err: wantErr},
+		&mockTracer{hops: []mockHop{
+			{ttl: 1, ip: net.ParseIP("192.0.2.2"), rtt: 1 * time.Millisecond},
+		}},
+	}
+
+	cfg := &Config{MaxHops: 30, PacketsPerHop: 1, Timeout: 500 * time.Millisecond}
+	mct := NewMultiContinuousTracer(cfg, tracers, targets, 5*time.Millisecond)
+	mct.Cycles = 3
+
+	var mu sync.Mutex
+	doneErrs := make(map[int]error)
+	cyclesByTarget := make(map[int]int)
+
+	mct.Run(context.Background(), nil, func(targetIndex int, cycle int, reached bool) {
+		mu.Lock()
+		cyclesByTarget[targetIndex]++
+		mu.Unlock()
+	}, func(targetIndex int, err error) {
+		mu.Lock()
+		doneErrs[targetIndex] = err
+		mu.Unlock()
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !errors.Is(doneErrs[0], wantErr) {
+		t.Errorf("expected target 0 done error %v, got %v", wantErr, doneErrs[0])
+	}
+	if err, ok := doneErrs[1]; !ok || err != nil {
+		t.Errorf("expected target 1 done with nil error, got present=%v err=%v", ok, err)
+	}
+	if cyclesByTarget[0] != 0 {
+		t.Errorf("expected failing target 0 to complete 0 cycles, got %d", cyclesByTarget[0])
+	}
+	if cyclesByTarget[1] != 3 {
+		t.Errorf("expected healthy target 1 to complete 3 cycles, got %d", cyclesByTarget[1])
 	}
 }
