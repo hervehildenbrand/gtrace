@@ -461,6 +461,41 @@ func runLocalTrace(ctx context.Context, cmd *cobra.Command, cfg *Config) (*hop.T
 	return runLocalTraceMTR(ctx, cmd, cfg, enricher, targetIP, timeout)
 }
 
+// probeEnrichCache caches hop enrichment per IP so subsequent probes (including
+// after pressing 'r' to reset MTR stats) reattach enrichment without extra lookups.
+type probeEnrichCache struct {
+	mu      sync.Mutex
+	entries map[string]hop.Enrichment
+}
+
+func newProbeEnrichCache() *probeEnrichCache {
+	return &probeEnrichCache{entries: make(map[string]hop.Enrichment)}
+}
+
+func (c *probeEnrichCache) get(ctx context.Context, enricher enrich.EnricherInterface, ttl int, ip net.IP, rtt time.Duration) hop.Enrichment {
+	if ip == nil || enricher == nil {
+		return hop.Enrichment{}
+	}
+	ipStr := ip.String()
+	c.mu.Lock()
+	if cached, ok := c.entries[ipStr]; ok {
+		c.mu.Unlock()
+		return cached
+	}
+	c.mu.Unlock()
+
+	h := hop.NewHop(ttl)
+	h.AddProbe(ip, rtt)
+	enricher.EnrichHop(ctx, h)
+
+	if ctx.Err() == nil {
+		c.mu.Lock()
+		c.entries[ipStr] = h.Enrichment
+		c.mu.Unlock()
+	}
+	return h.Enrichment
+}
+
 // runLocalTraceMTR runs a continuous MTR-style trace with the TUI.
 func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enricher enrich.EnricherInterface, targetIP net.IP, timeout time.Duration) (*hop.TraceResult, error) {
 	// Parse interval
@@ -501,8 +536,8 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 	tracerDone := make(chan struct{})
 	var traceFinished atomic.Bool
 
-	// Track enriched IPs to avoid re-enriching
-	enrichedIPs := make(map[string]bool)
+	// Cache enrichment per IP so probes after reset retain hostnames/ASN/geo
+	enrichCache := newProbeEnrichCache()
 
 	// Run continuous tracer in background
 	go func() {
@@ -523,17 +558,7 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 				TransportInfo: pr.TransportInfo,
 			}
 
-			// Enrich first occurrence of each IP
-			if pr.IP != nil && enricher != nil {
-				ipStr := pr.IP.String()
-				if !enrichedIPs[ipStr] {
-					enrichedIPs[ipStr] = true
-					h := hop.NewHop(pr.TTL)
-					h.AddProbe(pr.IP, pr.RTT)
-					enricher.EnrichHop(mtrCtx, h)
-					msg.Enrichment = h.Enrichment
-				}
-			}
+			msg.Enrichment = enrichCache.get(mtrCtx, enricher, pr.TTL, pr.IP, pr.RTT)
 
 			select {
 			case events <- msg:
@@ -627,9 +652,8 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 	var paused atomic.Bool
 	var completedTargets atomic.Int64
 
-	// Track enriched IPs
-	enrichedIPs := make(map[string]bool)
-	var enrichMu sync.Mutex
+	// Cache enrichment per IP so probes after reset retain hostnames/ASN/geo
+	enrichCache := newProbeEnrichCache()
 
 	// Create multi-tracer
 	mct := trace.NewMultiContinuousTracer(traceCfg, tracers, targets, interval)
@@ -658,23 +682,7 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 				},
 			}
 
-			// Enrich first occurrence
-			if pr.IP != nil && enricher != nil {
-				ipStr := pr.IP.String()
-				enrichMu.Lock()
-				needsEnrich := !enrichedIPs[ipStr]
-				if needsEnrich {
-					enrichedIPs[ipStr] = true
-				}
-				enrichMu.Unlock()
-
-				if needsEnrich {
-					h := hop.NewHop(pr.TTL)
-					h.AddProbe(pr.IP, pr.RTT)
-					enricher.EnrichHop(mtrCtx, h)
-					msg.Probe.Enrichment = h.Enrichment
-				}
-			}
+			msg.Probe.Enrichment = enrichCache.get(mtrCtx, enricher, pr.TTL, pr.IP, pr.RTT)
 
 			select {
 			case events <- msg:
