@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
+	"github.com/spf13/cobra"
 )
 
 func TestRootCommand_RequiresTarget(t *testing.T) {
@@ -1215,6 +1216,7 @@ func TestRootRejectsInvalidRemoteCombos(t *testing.T) {
 		{"explicit packets with simple from", []string{"example.com", "--from", "Paris", "--simple", "--packets", "5", "--dry-run"}, "packets"},
 		{"mixed magic and structured without semicolon", []string{"example.com", "--from", "Paris,city:Tokyo", "--dry-run"}, ";"},
 		{"ipv6 literal mismatch", []string{"8.8.8.8", "--from", "Paris", "-6", "--dry-run"}, "IPv4"},
+		{"delimiter-only from", []string{"example.com", "--from", " ; ", "--dry-run"}, "empty"},
 	}
 
 	for _, tt := range tests {
@@ -1447,4 +1449,61 @@ func TestFailedProbe_ShownAsFailed_CLI(t *testing.T) {
 			t.Errorf("failed dns must not display NOERROR: %q", out)
 		}
 	})
+}
+
+func TestPingAndDNS_RejectInvalidPort(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  func() *cobra.Command
+		args []string
+	}{
+		{"ping port 0", NewPingCmd, []string{"example.com", "--from", "Paris", "--protocol", "tcp", "--port", "0"}},
+		{"ping port 65536", NewPingCmd, []string{"example.com", "--from", "Paris", "--protocol", "tcp", "--port", "65536"}},
+		{"dns port 0", NewDNSCmd, []string{"example.com", "--from", "Paris", "--port", "0"}},
+		{"dns port 65536", NewDNSCmd, []string{"example.com", "--from", "Paris", "--port", "65536"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer srv.Close()
+
+			orig := newGlobalPingClient
+			newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
+				t.Errorf("unexpected API client call for invalid port in %v", tc.args)
+				c := globalping.NewClient(apiKey)
+				c.SetBaseURL(srv.URL)
+				return c
+			}
+			defer func() { newGlobalPingClient = orig }()
+
+			cmd := tc.cmd()
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(tc.args)
+
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected error for %v, got nil", tc.args)
+			}
+			if !strings.Contains(err.Error(), "port must be between 1 and 65535") {
+				t.Errorf("error = %q, want %q", err.Error(), "port must be between 1 and 65535")
+			}
+		})
+	}
+}
+
+func TestRootCommand_PortHelpMentionsDefaults(t *testing.T) {
+	cmd := NewRootCmd("dev")
+	f := cmd.Flags().Lookup("port")
+	if f == nil {
+		t.Fatal("missing --port flag")
+	}
+	want := "Port for TCP/UDP (80 for TCP, 33434 for UDP)"
+	if f.Usage != want {
+		t.Errorf("--port usage = %q, want %q", f.Usage, want)
+	}
 }

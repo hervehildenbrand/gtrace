@@ -82,6 +82,9 @@ Examples:
 
 			reqPort := 0
 			if cmd.Flags().Changed("port") {
+				if port < 1 || port > 65535 {
+					return fmt.Errorf("port must be between 1 and 65535")
+				}
 				reqPort = port
 			}
 			ipVersion := 0

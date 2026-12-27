@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -660,5 +661,68 @@ func TestCreateMeasurement_RateLimited(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("calls = %d, want 1 (no retry on create 429)", calls)
+	}
+}
+
+func TestParseRateLimitReset(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name    string
+		headers map[string]string
+		want    time.Duration
+		minDur  time.Duration
+		maxDur  time.Duration
+	}{
+		{
+			name:    "integer Retry-After",
+			headers: map[string]string{"Retry-After": "120"},
+			want:    120 * time.Second,
+		},
+		{
+			name:    "HTTP-date Retry-After",
+			headers: map[string]string{"Retry-After": now.Add(90 * time.Second).UTC().Format(http.TimeFormat)},
+			minDur:  80 * time.Second,
+			maxDur:  95 * time.Second,
+		},
+		{
+			name:    "future Unix X-RateLimit-Reset",
+			headers: map[string]string{"X-RateLimit-Reset": strconv.FormatInt(now.Add(60*time.Second).Unix(), 10)},
+			minDur:  55 * time.Second,
+			maxDur:  65 * time.Second,
+		},
+		{
+			name:    "past Unix X-RateLimit-Reset",
+			headers: map[string]string{"X-RateLimit-Reset": strconv.FormatInt(now.Add(-60*time.Second).Unix(), 10)},
+			want:    0,
+		},
+		{
+			name:    "relative seconds X-RateLimit-Reset",
+			headers: map[string]string{"X-RateLimit-Reset": "45"},
+			want:    45 * time.Second,
+		},
+		{
+			name:    "missing headers",
+			headers: map[string]string{},
+			want:    0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			for k, v := range tc.headers {
+				h.Set(k, v)
+			}
+			got := parseRateLimitReset(h)
+			if tc.minDur > 0 || tc.maxDur > 0 {
+				if got < tc.minDur || got > tc.maxDur {
+					t.Errorf("parseRateLimitReset() = %v, want in [%v, %v]", got, tc.minDur, tc.maxDur)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Errorf("parseRateLimitReset() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

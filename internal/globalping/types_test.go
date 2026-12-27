@@ -504,6 +504,10 @@ func TestParseLocationStrings(t *testing.T) {
 		{"zero limit", "country:US@0", "limit"},
 		{"mixed magic then structured", "Paris,city:Tokyo", ";"},
 		{"mixed structured then magic", "city:Tokyo,Paris", ";"},
+		{"empty string", "", "empty"},
+		{"whitespace and semicolon", " ; ", "empty"},
+		{"semicolons only", ";;;", "empty"},
+		{"commas only", ",,,", "empty"},
 	}
 
 	for _, tc := range invalid {
@@ -707,6 +711,64 @@ func TestMTRHop_ToHop_KeepsLoss(t *testing.T) {
 		}
 		if h.Probes[0].RTT != 0 || h.Probes[1].RTT != 0 {
 			t.Errorf("expected zero RTT on received probes, got %v, %v", h.Probes[0].RTT, h.Probes[1].RTT)
+		}
+	})
+
+	t.Run("partial timings with explicit drop", func(t *testing.T) {
+		mh := &MTRHop{
+			ResolvedAddress: "203.0.113.1",
+			Stats:           MTRStats{Total: 10, Rcv: 8, Drop: 2, Loss: 20.0, Avg: 5.0},
+			Timings:         []HopTiming{{RTT: 4.0}, {RTT: 6.0}},
+		}
+		h := mh.ToHop(1)
+		if got := h.LossPercent(); got != 20.0 {
+			t.Errorf("LossPercent() = %.1f, want 20.0", got)
+		}
+		if len(h.Probes) != 10 {
+			t.Errorf("len(Probes) = %d, want 10", len(h.Probes))
+		}
+	})
+
+	t.Run("partial timings with implicit drop", func(t *testing.T) {
+		mh := &MTRHop{
+			ResolvedAddress: "203.0.113.1",
+			Stats:           MTRStats{Total: 10, Rcv: 9, Drop: 0, Avg: 5.0},
+			Timings:         []HopTiming{{RTT: 4.0}, {RTT: 6.0}},
+		}
+		h := mh.ToHop(1)
+		if got := h.LossPercent(); got != 10.0 {
+			t.Errorf("LossPercent() = %.1f, want 10.0", got)
+		}
+		if len(h.Probes) != 10 {
+			t.Errorf("len(Probes) = %d, want 10", len(h.Probes))
+		}
+	})
+
+	t.Run("avg only total 10", func(t *testing.T) {
+		mh := &MTRHop{
+			ResolvedAddress: "203.0.113.1",
+			Stats:           MTRStats{Total: 10, Avg: 5.0},
+		}
+		h := mh.ToHop(1)
+		if got := h.LossPercent(); got != 90.0 {
+			t.Errorf("LossPercent() = %.1f, want 90.0", got)
+		}
+		if len(h.Probes) != 10 {
+			t.Errorf("len(Probes) = %d, want 10", len(h.Probes))
+		}
+	})
+
+	t.Run("avg only total 1", func(t *testing.T) {
+		mh := &MTRHop{
+			ResolvedAddress: "203.0.113.1",
+			Stats:           MTRStats{Total: 1, Avg: 5.0},
+		}
+		h := mh.ToHop(1)
+		if got := h.LossPercent(); got != 0.0 {
+			t.Errorf("LossPercent() = %.1f, want 0.0", got)
+		}
+		if len(h.Probes) != 1 {
+			t.Errorf("len(Probes) = %d, want 1", len(h.Probes))
 		}
 	})
 

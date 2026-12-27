@@ -17,21 +17,25 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-const mtrBudget = 45 * time.Second
+const (
+	mtrBudget        = 45 * time.Second
+	mtrEnrichTimeout = 5 * time.Second
+)
 
 // handlers holds shared state for MCP tool handlers.
 type handlers struct {
-	apiKey          string
-	enricher        *enrich.Enricher
-	enricherOnce    sync.Once
-	mtrBudget       time.Duration
+	apiKey              string
+	enricher            enrich.EnricherInterface
+	enricherOnce        sync.Once
+	mtrBudget           time.Duration
+	enrichTimeout       time.Duration
 	checkPrivileges     func() error
 	newLocalTracer      func(*trace.Config) (trace.Tracer, error)
 	geoLookup           func(context.Context, net.IP) (*enrich.GeoResult, error)
 	newGlobalPingClient func(string) *globalping.Client
 }
 
-func (h *handlers) getEnricher() *enrich.Enricher {
+func (h *handlers) getEnricher() enrich.EnricherInterface {
 	h.enricherOnce.Do(func() {
 		if h.enricher == nil {
 			h.enricher = enrich.NewEnricher()
@@ -45,6 +49,13 @@ func (h *handlers) getMTRBudget() time.Duration {
 		return h.mtrBudget
 	}
 	return mtrBudget
+}
+
+func (h *handlers) getEnrichTimeout() time.Duration {
+	if h.enrichTimeout > 0 {
+		return h.enrichTimeout
+	}
+	return mtrEnrichTimeout
 }
 
 func (h *handlers) privilegeCheck() error {
@@ -153,7 +164,7 @@ func (h *handlers) handleListProbes(ctx context.Context, req mcp.CallToolRequest
 		limit = 20
 	}
 
-	client := globalping.NewClient(h.apiKey)
+	client := h.globalPingClient()
 	probes, err := client.ListProbes(ctx, filter)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to list probes: %v", err)), nil
@@ -339,8 +350,10 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 	updateMCPRateLimitFlags(stats)
 	updateMCPECMPClassification(stats)
 
-	// Enrich unique hop IPs concurrently using the shared enricher and parent ctx.
-	enrichMTRStats(ctx, h.getEnricher(), stats)
+	// Enrich unique hop IPs concurrently using the shared enricher with a bounded timeout.
+	enrichCtx, enrichCancel := context.WithTimeout(ctx, h.getEnrichTimeout())
+	defer enrichCancel()
+	enrichMTRStats(enrichCtx, h.getEnricher(), stats)
 
 	meta := mtrMeta{
 		target:          target,
@@ -355,7 +368,7 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 }
 
 // enrichMTRStats enriches unique primary and ECMP IPs concurrently, respecting ctx.
-func enrichMTRStats(ctx context.Context, enricher *enrich.Enricher, stats map[int]*display.HopStats) {
+func enrichMTRStats(ctx context.Context, enricher enrich.EnricherInterface, stats map[int]*display.HopStats) {
 	unique := make(map[string]net.IP)
 	for _, s := range stats {
 		if ip := s.PrimaryIP(); ip != nil {
@@ -472,7 +485,7 @@ func (h *handlers) handleGlobalPing(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(fmt.Sprintf("invalid request: %v", err)), nil
 	}
 
-	client := globalping.NewClient(h.apiKey)
+	client := h.globalPingClient()
 	result, err := client.RunMTRMeasurement(ctx, measReq)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("GlobalPing measurement failed: %v", err)), nil
@@ -553,7 +566,7 @@ func (h *handlers) handlePing(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(fmt.Sprintf("invalid request: %v", err)), nil
 	}
 
-	client := globalping.NewClient(h.apiKey)
+	client := h.globalPingClient()
 	result, err := client.RunPingMeasurement(ctx, measReq)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("ping measurement failed: %v", err)), nil

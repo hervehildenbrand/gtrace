@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1029,6 +1030,205 @@ func TestHandleDNS_PortWithoutProtocolDefaultsToUDP(t *testing.T) {
 			}
 			if captured.Options.Port != 5353 {
 				t.Errorf("Port = %d, want 5353", captured.Options.Port)
+			}
+		})
+	}
+}
+
+type fakeEnricher struct {
+	enrichIPFn func(ctx context.Context, ip net.IP) (*hop.Enrichment, error)
+}
+
+func (f *fakeEnricher) EnrichIP(ctx context.Context, ip net.IP) (*hop.Enrichment, error) {
+	return f.enrichIPFn(ctx, ip)
+}
+
+func (f *fakeEnricher) EnrichHop(context.Context, *hop.Hop) {}
+
+func (f *fakeEnricher) EnrichTrace(context.Context, *hop.TraceResult) {}
+
+func TestEnrichMTRStats_RespectsContextDeadline(t *testing.T) {
+	t.Run("cancelled context skips lookups", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		called := false
+		fe := &fakeEnricher{
+			enrichIPFn: func(context.Context, net.IP) (*hop.Enrichment, error) {
+				called = true
+				return &hop.Enrichment{Hostname: "should-not-run"}, nil
+			},
+		}
+
+		s1 := display.NewHopStats(1)
+		s1.AddProbe(net.ParseIP("192.0.2.1"), time.Millisecond)
+		stats := map[int]*display.HopStats{1: s1}
+
+		enrichMTRStats(ctx, fe, stats)
+		if called {
+			t.Fatal("expected already-cancelled context to skip EnrichIP calls")
+		}
+	})
+
+	t.Run("short deadline returns partial enrichment promptly", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		fastIP := "192.0.2.1"
+		slowIP := "192.0.2.2"
+		fe := &fakeEnricher{
+			enrichIPFn: func(c context.Context, ip net.IP) (*hop.Enrichment, error) {
+				if ip.String() == fastIP {
+					return &hop.Enrichment{Hostname: "fast.example"}, nil
+				}
+				<-c.Done()
+				return nil, c.Err()
+			},
+		}
+
+		s1 := display.NewHopStats(1)
+		s1.AddProbe(net.ParseIP(fastIP), time.Millisecond)
+		s2 := display.NewHopStats(2)
+		s2.AddProbe(net.ParseIP(slowIP), time.Millisecond)
+		stats := map[int]*display.HopStats{1: s1, 2: s2}
+
+		start := time.Now()
+		enrichMTRStats(ctx, fe, stats)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("enrichMTRStats took %v, want prompt return near 50ms deadline", elapsed)
+		}
+		if got := s1.Enrichment.Hostname; got != "fast.example" {
+			t.Errorf("fast hop hostname = %q, want %q", got, "fast.example")
+		}
+		if got := s2.Enrichment.Hostname; got != "" {
+			t.Errorf("slow hop hostname = %q, want empty", got)
+		}
+	})
+}
+
+func TestHandleMTR_CapsEnrichmentTimeout(t *testing.T) {
+	const capTimeout = 60 * time.Millisecond
+	fastIP := "192.0.2.10"
+	slowIP := "192.0.2.20"
+
+	var (
+		mu                sync.Mutex
+		sawDeadline       bool
+		deadlineRemaining time.Duration
+	)
+	fe := &fakeEnricher{
+		enrichIPFn: func(ctx context.Context, ip net.IP) (*hop.Enrichment, error) {
+			if d, ok := ctx.Deadline(); ok {
+				mu.Lock()
+				sawDeadline = true
+				deadlineRemaining = time.Until(d)
+				mu.Unlock()
+			}
+			if ip.String() == fastIP {
+				return &hop.Enrichment{Hostname: "fast.local"}, nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	h := &handlers{
+		enricher:        fe,
+		mtrBudget:       5 * time.Second,
+		enrichTimeout:   capTimeout,
+		checkPrivileges: func() error { return nil },
+		newLocalTracer: func(*trace.Config) (trace.Tracer, error) {
+			return &fakeMCPTracer{
+				traceFn: func(ctx context.Context, target net.IP, cb trace.HopCallback) (*hop.TraceResult, error) {
+					tr := hop.NewTraceResult(target.String(), target.String())
+					tr.ReachedTarget = true
+					for i, ipStr := range []string{fastIP, slowIP} {
+						hp := hop.NewHop(i + 1)
+						hp.AddProbe(net.ParseIP(ipStr), time.Millisecond)
+						tr.AddHop(hp)
+						if cb != nil {
+							cb(hp)
+						}
+					}
+					return tr, nil
+				},
+			}, nil
+		},
+	}
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{
+		"target":   slowIP,
+		"cycles":   float64(1),
+		"interval": "1ms",
+		"format":   "json",
+	}
+
+	start := time.Now()
+	res, err := h.handleMTR(context.Background(), req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected partial MTR result, got tool error: %s", resultText(t, res))
+	}
+	if !sawDeadline {
+		t.Fatal("expected handleMTR to pass a context with a deadline to enrichMTRStats")
+	}
+	if deadlineRemaining <= 0 || deadlineRemaining > capTimeout+20*time.Millisecond {
+		t.Errorf("enrichment deadline remaining = %v, want bounded by %v", deadlineRemaining, capTimeout)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Errorf("handleMTR took %v, want prompt return after %v enrichment cap", elapsed, capTimeout)
+	}
+	report, ok := res.StructuredContent.(*mtrReport)
+	if !ok {
+		t.Fatalf("structuredContent is %T, want *mtrReport", res.StructuredContent)
+	}
+	if len(report.Hops) != 2 || report.Hops[0].Hostname != "fast.local" {
+		t.Errorf("unexpected hops enrichment: %+v", report.Hops)
+	}
+}
+
+func TestGlobalPingHandlers_UseClientFactory(t *testing.T) {
+	cases := []struct {
+		name string
+		fn   func(*handlers, context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error)
+		args map[string]any
+	}{
+		{"list_probes", (*handlers).handleListProbes, map[string]any{}},
+		{"globalping", (*handlers).handleGlobalPing, map[string]any{"target": "example.com", "from": "Paris"}},
+		{"ping", (*handlers).handlePing, map[string]any{"target": "example.com", "from": "Paris"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer srv.Close()
+
+			called := false
+			h := &handlers{
+				newGlobalPingClient: func(apiKey string) *globalping.Client {
+					called = true
+					c := globalping.NewClient(apiKey)
+					c.SetBaseURL(srv.URL)
+					return c
+				},
+			}
+
+			// Cancel context up front so no live HTTP call can occur even if the factory is bypassed.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			req := mcplib.CallToolRequest{}
+			req.Params.Arguments = tc.args
+			_, _ = tc.fn(h, ctx, req)
+
+			if !called {
+				t.Errorf("%s did not use h.globalPingClient()", tc.name)
 			}
 		})
 	}

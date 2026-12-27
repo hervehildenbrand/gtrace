@@ -234,6 +234,9 @@ func parseLocationsByDelimiter(s, delim string) ([]Location, error) {
 			locs = append(locs, loc)
 		}
 	}
+	if len(locs) == 0 {
+		return nil, errors.New("empty location")
+	}
 	return locs, nil
 }
 
@@ -580,6 +583,12 @@ func addMTRStatsProbes(h *hop.Hop, ip net.IP, timings []HopTiming, stats MTRStat
 			rtt := time.Duration(t.RTT * float64(time.Millisecond))
 			h.AddProbe(ip, rtt)
 		}
+		if drops > 0 && stats.Rcv > len(timings) {
+			avgRTT := time.Duration(stats.Avg * float64(time.Millisecond))
+			for range stats.Rcv - len(timings) {
+				h.AddProbe(ip, avgRTT)
+			}
+		}
 		for range drops {
 			h.AddTimeout()
 		}
@@ -600,6 +609,9 @@ func addMTRStatsProbes(h *hop.Hop, ip net.IP, timings []HopTiming, stats MTRStat
 	if stats.Avg > 0 {
 		rtt := time.Duration(stats.Avg * float64(time.Millisecond))
 		h.AddProbe(ip, rtt)
+		if stats.Drop == 0 && drops == stats.Total && drops > 0 {
+			drops--
+		}
 		for range drops {
 			h.AddTimeout()
 		}

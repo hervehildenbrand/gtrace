@@ -315,7 +315,7 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 
 	// Protocol flags
 	cmd.Flags().StringVar(&cfg.Protocol, "protocol", "icmp", "Protocol: icmp|udp|tcp")
-	cmd.Flags().IntVar(&cfg.Port, "port", 33434, "Port for TCP/UDP")
+	cmd.Flags().IntVar(&cfg.Port, "port", 33434, "Port for TCP/UDP (80 for TCP, 33434 for UDP)")
 	cmd.Flags().IntVar(&cfg.MaxHops, "max-hops", 30, "Maximum hops")
 	cmd.Flags().IntVar(&cfg.Packets, "packets", 3, "Packets per hop")
 	cmd.Flags().StringVar(&cfg.Timeout, "timeout", "500ms", "Per-hop timeout (MTR default: 500ms)")
