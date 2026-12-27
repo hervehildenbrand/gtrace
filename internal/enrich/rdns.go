@@ -69,5 +69,5 @@ func (l *RDNSLookup) formatPTRQuery(ip net.IP) string {
 
 // cleanHostname removes the trailing dot from DNS names.
 func (l *RDNSLookup) cleanHostname(hostname string) string {
-	return hop.CleanText(strings.TrimSuffix(hostname, "."))
+	return strings.TrimSuffix(hop.CleanText(hostname), ".")
 }

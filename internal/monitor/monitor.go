@@ -127,14 +127,14 @@ func (m *Monitor) DetectChanges(prev, curr *hop.TraceResult) []Change {
 func (m *Monitor) checkThresholds(hopNum int, prev, curr *hop.Hop) []Change {
 	var changes []Change
 
-	if m.config.LatencyThreshold > 0 {
+	if m.config.LatencyThreshold > 0 && curr.PrimaryIP() != nil {
 		currRTT := curr.AvgRTT()
 		if currRTT > m.config.LatencyThreshold {
 			if !m.latencyActive[hopNum] {
 				m.latencyActive[hopNum] = true
 				var prevRTT time.Duration
 				msg := fmt.Sprintf("Latency %.1fms exceeded threshold %.1fms", msec(currRTT), msec(m.config.LatencyThreshold))
-				if prev != nil {
+				if prev != nil && prev.PrimaryIP() != nil {
 					prevRTT = prev.AvgRTT()
 					msg = fmt.Sprintf("Latency increased from %.1fms to %.1fms (threshold: %.1fms)", msec(prevRTT), msec(currRTT), msec(m.config.LatencyThreshold))
 				}

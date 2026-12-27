@@ -1202,7 +1202,6 @@ func runGraphMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 			return err
 		}
 		result.Source = "Local"
-		result.Target = cfg.Target
 		sources = []*hop.TraceResult{result}
 	}
 

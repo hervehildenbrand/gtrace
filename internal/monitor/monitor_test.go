@@ -383,4 +383,52 @@ func TestMonitor_ThresholdCrossing(t *testing.T) {
 			t.Fatalf("Run loss cycles [100,100,0,100]: got %d loss alerts, want 2", total)
 		}
 	})
+
+	t.Run("silent hop keeps active latency alert", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.LatencyThreshold = 100 * time.Millisecond
+		m := NewMonitor(cfg)
+
+		t300 := createTraceWithRTT("203.0.113.1", 300*time.Millisecond)
+		silent := createSilentHopTrace(1)
+
+		if got := countType(m.DetectChanges(nil, t300), ChangeTypeLatency); got != 1 {
+			t.Fatalf("initial 300ms: got %d latency alerts, want 1", got)
+		}
+		if got := countType(m.DetectChanges(t300, silent), ChangeTypeLatency); got != 0 {
+			t.Fatalf("300ms->silent: got %d latency alerts, want 0", got)
+		}
+		if !m.latencyActive[1] {
+			t.Fatalf("silent hop must not clear latencyActive[1]")
+		}
+		if got := countType(m.DetectChanges(silent, t300), ChangeTypeLatency); got != 0 {
+			t.Fatalf("silent->300ms after active alert: got %d latency alerts, want 0", got)
+		}
+	})
+
+	t.Run("silent to slow hop alerts without from 0.0ms wording", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.LatencyThreshold = 100 * time.Millisecond
+		m := NewMonitor(cfg)
+
+		silent := createSilentHopTrace(1)
+		t300 := createTraceWithRTT("203.0.113.1", 300*time.Millisecond)
+
+		changes := m.DetectChanges(silent, t300)
+		var latency []Change
+		for _, c := range changes {
+			if c.Type == ChangeTypeLatency {
+				latency = append(latency, c)
+			}
+		}
+		if len(latency) != 1 {
+			t.Fatalf("silent->300ms: got %d latency alerts, want 1 (%v)", len(latency), changes)
+		}
+		if strings.Contains(latency[0].Message, "from 0.0ms") {
+			t.Errorf("latency message must not say 'from 0.0ms': %q", latency[0].Message)
+		}
+		if want := "Latency 300.0ms exceeded threshold 100.0ms"; latency[0].Message != want {
+			t.Errorf("latency message = %q, want %q", latency[0].Message, want)
+		}
+	})
 }

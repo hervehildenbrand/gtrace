@@ -696,3 +696,31 @@ func TestGraph_ReversedPaths_NoDanglingLane(t *testing.T) {
 		t.Errorf("target row not found in output:\n%s", out)
 	}
 }
+
+func TestGraphRenderer_ASOverview_CGNATLabeledPrivate(t *testing.T) {
+	tr := testTrace("Local", "t", "8.8.8.8", true,
+		[]string{"100.64.0.1"}, []string{"8.8.8.8"})
+	tr.Hops[1].Enrichment = hop.Enrichment{ASN: 15169, ASOrg: "GOOGLE"}
+
+	buf := new(bytes.Buffer)
+	if err := NewGraphRenderer(buf, true).Render([]*hop.TraceResult{tr}); err != nil {
+		t.Fatalf("unexpected render error: %v", err)
+	}
+	out := buf.String()
+
+	foundOverview := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "○─▶") {
+			foundOverview = true
+			if !strings.Contains(line, "private") {
+				t.Errorf("expected CGNAT hop to render as 'private' in AS overview: %q", line)
+			}
+			if strings.Contains(line, "?") {
+				t.Errorf("CGNAT hop must not render as '?' in AS overview: %q", line)
+			}
+		}
+	}
+	if !foundOverview {
+		t.Fatalf("AS overview line not found in output:\n%s", out)
+	}
+}

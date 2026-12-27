@@ -176,7 +176,7 @@ func distinctIPs(h *hop.Hop) []string {
 
 func isPrivateNodeIP(ip string) bool {
 	parsed := net.ParseIP(ip)
-	return parsed != nil && (enrich.IsPrivateIP(parsed) || parsed.IsLinkLocalUnicast())
+	return parsed != nil && enrich.IsPrivateIP(parsed)
 }
 
 // sharedPrivateIPs returns private, CGNAT, or link-local IPs seen by more than
