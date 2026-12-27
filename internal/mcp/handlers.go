@@ -423,7 +423,10 @@ func (h *handlers) handleGlobalPing(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	locations := globalping.ParseLocationStrings(from)
+	locations, err := globalping.ParseLocationStrings(from)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("invalid from location: %v", err)), nil
+	}
 	if len(locations) == 0 {
 		return mcp.NewToolResultError("no valid locations provided"), nil
 	}
@@ -432,19 +435,22 @@ func (h *handlers) handleGlobalPing(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	opts := globalping.MeasurementOptions{}
-	if v := req.GetString("protocol", ""); v != "" {
-		opts.Protocol = strings.ToUpper(v)
+	ipVersion := 0
+	if req.GetBool("ipv4", false) {
+		ipVersion = 4
+	} else if req.GetBool("ipv6", false) {
+		ipVersion = 6
 	}
-	if v := req.GetInt("port", 0); v > 0 {
-		opts.Port = v
-	}
-	ipv4 := req.GetBool("ipv4", false)
-	ipv6 := req.GetBool("ipv6", false)
-	if ipv4 {
-		opts.IPVersion = 4
-	} else if ipv6 {
-		opts.IPVersion = 6
+	opts, err := globalping.BuildOptions(
+		globalping.MeasurementTypeMTR,
+		target,
+		req.GetString("protocol", ""),
+		req.GetInt("port", 0),
+		0,
+		ipVersion,
+	)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	measReq := &globalping.MeasurementRequest{
@@ -498,7 +504,10 @@ func (h *handlers) handlePing(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	locations := globalping.ParseLocationStrings(from)
+	locations, err := globalping.ParseLocationStrings(from)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("invalid from location: %v", err)), nil
+	}
 	if len(locations) == 0 {
 		return mcp.NewToolResultError("no valid locations provided"), nil
 	}
@@ -507,23 +516,22 @@ func (h *handlers) handlePing(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	opts := globalping.MeasurementOptions{}
-	if v := req.GetString("protocol", ""); v != "" {
-		opts.Protocol = strings.ToUpper(v)
+	ipVersion := 0
+	if req.GetBool("ipv4", false) {
+		ipVersion = 4
+	} else if req.GetBool("ipv6", false) {
+		ipVersion = 6
 	}
-	if v := req.GetInt("port", 0); v > 0 {
-		opts.Port = v
-	}
-	if v := req.GetInt("packets", 0); v > 0 {
-		opts.Packets = v
-	}
-	// Only set IPVersion for hostname targets — API rejects it for IPs
-	if net.ParseIP(target) == nil {
-		if req.GetBool("ipv4", false) {
-			opts.IPVersion = 4
-		} else if req.GetBool("ipv6", false) {
-			opts.IPVersion = 6
-		}
+	opts, err := globalping.BuildOptions(
+		globalping.MeasurementTypePing,
+		target,
+		req.GetString("protocol", ""),
+		req.GetInt("port", 0),
+		req.GetInt("packets", 0),
+		ipVersion,
+	)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	measReq := &globalping.MeasurementRequest{
@@ -557,7 +565,10 @@ func (h *handlers) handleDNS(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	locations := globalping.ParseLocationStrings(from)
+	locations, err := globalping.ParseLocationStrings(from)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("invalid from location: %v", err)), nil
+	}
 	if len(locations) == 0 {
 		return mcp.NewToolResultError("no valid locations provided"), nil
 	}
@@ -566,29 +577,30 @@ func (h *handlers) handleDNS(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	opts := globalping.MeasurementOptions{}
+	ipVersion := 0
+	if req.GetBool("ipv4", false) {
+		ipVersion = 4
+	} else if req.GetBool("ipv6", false) {
+		ipVersion = 6
+	}
+	opts, err := globalping.BuildOptions(
+		globalping.MeasurementTypeDNS,
+		target,
+		req.GetString("protocol", ""),
+		req.GetInt("port", 0),
+		0,
+		ipVersion,
+	)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	if v := req.GetString("query_type", ""); v != "" {
 		opts.Query = &globalping.DNSQuery{Type: strings.ToUpper(v)}
 	}
-	if v := req.GetString("resolver", ""); v != "" {
-		opts.Resolver = v
-	}
-	if v := req.GetString("protocol", ""); v != "" {
-		opts.Protocol = strings.ToUpper(v)
-	}
-	if v := req.GetInt("port", 0); v > 0 {
-		opts.Port = v
+	if err := globalping.SetDNSResolver(&opts, req.GetString("resolver", ""), ipVersion); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	opts.Trace = req.GetBool("trace", false)
-	// Only set IPVersion when resolver is not already an IP address
-	resolverIsIP := opts.Resolver != "" && net.ParseIP(opts.Resolver) != nil
-	if !resolverIsIP {
-		if req.GetBool("ipv4", false) {
-			opts.IPVersion = 4
-		} else if req.GetBool("ipv6", false) {
-			opts.IPVersion = 6
-		}
-	}
 
 	measReq := &globalping.MeasurementRequest{
 		Type:      globalping.MeasurementTypeDNS,

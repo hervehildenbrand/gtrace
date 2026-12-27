@@ -105,7 +105,7 @@ sudo gtrace mtu 8.8.8.8
 sudo gtrace 8.8.8.8
 
 # Compare local and remote traces
-sudo gtrace 8.8.8.8 --compare --from "New York,London"
+sudo gtrace 8.8.8.8 --compare --from "New York;London"
 
 # Visual path graph (git-log style DAG): paths from multiple probes
 # converging toward the destination, convergence points highlighted
@@ -168,9 +168,14 @@ MTR rows also display `[NAT]` when NAT is detected and `[MTU:N]` (`[MTU:N!]` for
 
 | Flag | Description |
 |------|-------------|
-| `--from` | Probe locations, comma-separated (max 5) |
-| `--compare` | Compare local trace with remote probes |
-| `--api-key` | GlobalPing API key for higher rate limits |
+| `--from` | Probe locations (max 5). Separate multiple locations with `;` (e.g., `"Paris;Tokyo;DE"` or `"Paris;city:Tokyo,asn:AS2497"`). Plain comma-separated locations still work when no structured filter is used |
+| `--compare` | Compare local trace with remote probes (cannot be combined with `--monitor`) |
+| `--no-local` | Skip local trace, compare remote locations only (requires `--from` with 2+ locations) |
+| `--api-key` | GlobalPing API key for higher rate limits (also supported on `gtrace probes`, with `GLOBALPING_API_KEY` env fallback on `probes` and `mcp`) |
+
+When using `--from`, only explicitly set `--port` (TCP/UDP) and `--packets` (MTR, 1-16) are sent so GlobalPing uses its own defaults otherwise. Unsupported or conflicting combinations are rejected upfront: `--monitor` with `--from`/`--compare`/`--no-local`, multiple targets with `--from`/`--simple`/`--monitor`/`-o`, explicit `--max-hops` with `--from`, explicit `--packets` with `--from --simple`, and `-4`/`-6` conflicting with an IP literal target or DNS resolver.
+
+Use `gtrace probes` to discover probes; `--tag` uses case-insensitive substring matching (for example, `--tag datacenter` matches `datacenter-network`, alongside `eyeball-network`). For `gtrace dns --resolver`, use a non-blacklisted resolver such as `8.8.8.8` (GlobalPing blocks `1.1.1.1`). Failed remote ping and DNS probes display `Status: failed` with the probe's failure output.
 
 ### Export
 
@@ -317,7 +322,7 @@ JSON includes full hop data with ASN, geolocation, timing, and detection results
 sudo gtrace 8.8.8.8 --compare --from Paris
 
 # Compare against multiple remote locations (up to 5)
-sudo gtrace 8.8.8.8 --compare --from "Paris,Tokyo"
+sudo gtrace 8.8.8.8 --compare --from "Paris;Tokyo"
 ```
 
 Each remote location produces its own side-by-side comparison against the local trace, separated by `===`. Column headers show the actual probe location (e.g. "Paris, FR, OVH SAS").
@@ -333,7 +338,7 @@ gtrace includes a built-in [MCP](https://modelcontextprotocol.io/) server that e
 | `traceroute` | Full traceroute with ASN, geo, MPLS enrichment | Yes |
 | `mtr` | MTR report with packet loss and latency stats | Yes |
 | `globalping` | Remote traceroute from worldwide probe locations | No |
-| `list_probes` | Discover GlobalPing probe locations (filter by country, city, ASN, network) | No |
+| `list_probes` | Discover GlobalPing probe locations (filter by country, city, ASN, network, or tag substring) | No |
 | `ping` | Distributed ICMP/TCP ping via GlobalPing | No |
 | `dns` | Distributed DNS lookup via GlobalPing (all record types, trace mode) | No |
 | `asn_lookup` | ASN info for an IP (org, prefix, country) | No |
@@ -350,7 +355,7 @@ Every tool accepts `format: "text"` (default, human-readable) or `format: "json"
 
 `traceroute` and `globalping` also accept `view: "graph"` to render the visual path graph (forks, merges, per-source strands) instead of the classic table; `view` is ignored when `format` is `json`.
 
-MCP `traceroute` and `mtr` default to port `80` for TCP and `33434` for UDP. MCP `mtr` stops after a 45-second budget and returns partial progress with `reachedTarget` and `truncated` fields in JSON (and summary notes in text when the target is not reached or the budget expires). `geo_lookup` returns a tool error for private IPs and lookup failures instead of `0, 0`.
+MCP `traceroute` and `mtr` default to port `80` for TCP and `33434` for UDP. MCP `mtr` stops after a 45-second budget and returns partial progress with `reachedTarget` and `truncated` fields in JSON (and summary notes in text when the target is not reached or the budget expires). MCP `globalping` does not accept `max_hops` (GlobalPing does not support configuring max hops), `list_probes` `tag` matches case-insensitive substrings (e.g., `datacenter-network`, `eyeball-network`), and `dns` resolver examples use `8.8.8.8` (GlobalPing blocks `1.1.1.1`). `geo_lookup` returns a tool error for private IPs and lookup failures instead of `0, 0`.
 
 The `traceroute` tool's `discover_mtu` parameter runs active per-hop Path MTU Discovery (icmp/udp only): results include each hop's MTU, PMTUD black-hole flags, and the end-to-end `pathMtu`. GlobalPing probes cannot vary packet size, so the `globalping` tool does not support MTU discovery.
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"strings"
 	"time"
 
@@ -38,7 +37,7 @@ Examples:
   gtrace dns example.com --from Paris
   gtrace dns example.com --from "Tokyo; London" --type MX
   gtrace dns gmail.com --from "country:US" --type MX
-  gtrace dns example.com --from Paris --resolver 1.1.1.1
+  gtrace dns example.com --from Paris --resolver 8.8.8.8
   gtrace dns example.com --from Paris --trace
   gtrace dns example.com --from Paris --protocol tcp --json`,
 		Args:         cobra.ExactArgs(1),
@@ -73,29 +72,32 @@ Examples:
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 
-			locations := globalping.ParseLocationStrings(from)
+			locations, err := globalping.ParseLocationStrings(from)
+			if err != nil {
+				return fmt.Errorf("invalid --from: %w", err)
+			}
 			if len(locations) > globalping.MaxLocations {
 				return fmt.Errorf("too many locations: %d (maximum %d)", len(locations), globalping.MaxLocations)
 			}
 
-			opts := globalping.MeasurementOptions{
-				Protocol: strings.ToUpper(protocol),
-				Port:     port,
-				Query:    &globalping.DNSQuery{Type: queryType},
-				Trace:    trace,
+			reqPort := 0
+			if cmd.Flags().Changed("port") {
+				reqPort = port
 			}
-			if resolver != "" {
-				opts.Resolver = resolver
+			ipVersion := 0
+			if ipv4 {
+				ipVersion = 4
+			} else if ipv6 {
+				ipVersion = 6
 			}
-			// Only set IPVersion when both target and resolver are hostnames
-			// — the GlobalPing API rejects it when either is already an IP
-			resolverIsIP := resolver != "" && net.ParseIP(resolver) != nil
-			if !resolverIsIP {
-				if ipv4 {
-					opts.IPVersion = 4
-				} else if ipv6 {
-					opts.IPVersion = 6
-				}
+			opts, err := globalping.BuildOptions(globalping.MeasurementTypeDNS, target, protocol, reqPort, 0, ipVersion)
+			if err != nil {
+				return err
+			}
+			opts.Query = &globalping.DNSQuery{Type: queryType}
+			opts.Trace = trace
+			if err := globalping.SetDNSResolver(&opts, resolver, ipVersion); err != nil {
+				return err
 			}
 
 			req := &globalping.MeasurementRequest{
@@ -105,10 +107,7 @@ Examples:
 				Options:   opts,
 			}
 
-			client := globalping.NewClient(apiKey)
-			client.SetRetryCallback(func(attempt int, delay time.Duration) {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Rate limited. Retrying in %v (attempt %d/3)...\n", delay, attempt)
-			})
+			client := newGlobalPingClient(cmd.ErrOrStderr(), apiKey)
 
 			if !jsonOut {
 				fmt.Fprintf(cmd.ErrOrStderr(), "DNS lookup %s (%s) from %s via GlobalPing\n",
@@ -190,6 +189,13 @@ func displayDNSResult(cmd *cobra.Command, pr *globalping.DNSProbeResult, traceMo
 	fmt.Fprintf(w, "\n=== From %s ===\n", loc)
 
 	r := pr.Result
+	if r.Status != "" && r.Status != string(globalping.StatusFinished) {
+		fmt.Fprintf(w, "Status: %s\n", r.Status)
+		if r.RawOutput != "" {
+			fmt.Fprintf(w, "%s\n", strings.TrimSpace(r.RawOutput))
+		}
+		return
+	}
 
 	// For trace mode, show raw output
 	if traceMode && r.RawOutput != "" {

@@ -347,6 +347,13 @@ func formatPingResults(results []globalping.PingProbeResult, target string) stri
 			pr.Probe.City, pr.Probe.Country, pr.Probe.ASN, pr.Probe.Network)
 
 		r := pr.Result
+		if r.Status != "" && r.Status != string(globalping.StatusFinished) {
+			fmt.Fprintf(&sb, "Status: %s\n", r.Status)
+			if r.RawOutput != "" {
+				fmt.Fprintf(&sb, "%s\n", strings.TrimSpace(r.RawOutput))
+			}
+			continue
+		}
 		if r.ResolvedHostname != "" && r.ResolvedHostname != r.ResolvedAddress {
 			fmt.Fprintf(&sb, "Target: %s (%s)\n", r.ResolvedAddress, r.ResolvedHostname)
 		} else if r.ResolvedAddress != "" {
@@ -390,6 +397,13 @@ func formatDNSResults(results []globalping.DNSProbeResult, target string, trace 
 			pr.Probe.City, pr.Probe.Country, pr.Probe.ASN, pr.Probe.Network)
 
 		r := pr.Result
+		if r.Status != "" && r.Status != string(globalping.StatusFinished) {
+			fmt.Fprintf(&sb, "Status: %s\n", r.Status)
+			if r.RawOutput != "" {
+				fmt.Fprintf(&sb, "%s\n", strings.TrimSpace(r.RawOutput))
+			}
+			continue
+		}
 
 		if trace && r.RawOutput != "" {
 			sb.WriteString(r.RawOutput)

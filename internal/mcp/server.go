@@ -145,7 +145,7 @@ Filter by country (ISO code), city, ASN number, network name, or tag. Returns pr
 Examples:
 - Find probes in Japan: {"country": "JP"}
 - Find probes in Cloudflare's network: {"asn": 13335}
-- Find probes at a specific IXP or network: {"network": "LINX"} or {"tag": "datacenter"}
+- Find probes at a specific IXP or network: {"network": "LINX"} or {"tag": "datacenter-network"}
 
 When format="json", returns structuredContent as {"probes": [...]}.`),
 		mcp.WithString("country",
@@ -161,7 +161,7 @@ When format="json", returns structuredContent as {"probes": [...]}.`),
 			mcp.Description("Network name filter (case-insensitive substring match)"),
 		),
 		mcp.WithString("tag",
-			mcp.Description("Probe tag filter (e.g., datacenter, eyeball)"),
+			mcp.Description("Probe tag filter (case-insensitive substring match, e.g., datacenter-network, eyeball-network)"),
 		),
 		mcp.WithNumber("limit",
 			mcp.Description("Maximum number of probes to return (default: 20)"),
@@ -205,9 +205,6 @@ When format="json", returns structuredContent as {"traces": [...]}.`),
 		),
 		mcp.WithNumber("port",
 			mcp.Description("Destination port for TCP/UDP probes"),
-		),
-		mcp.WithNumber("max_hops",
-			mcp.Description("Maximum number of hops"),
 		),
 		mcp.WithBoolean("ipv4",
 			mcp.Description("Force IPv4 only"),
@@ -306,7 +303,7 @@ Does not require root privileges. No API key needed (rate-limited).
 Examples:
 - A record: target="example.com", from="Paris"
 - MX records: target="gmail.com", from="Tokyo", query_type="MX"
-- With custom resolver: target="example.com", from="London", resolver="1.1.1.1"
+- With custom resolver: target="example.com", from="London", resolver="8.8.8.8"
 - Delegation trace: target="example.com", from="Paris", trace=true
 
 When format="json", returns structuredContent as {"results": [...]}.`),

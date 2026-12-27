@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ func NewProbesCmd() *cobra.Command {
 		tag        string
 		jsonOutput bool
 		limit      int
+		apiKey     string
 	)
 
 	cmd := &cobra.Command{
@@ -38,6 +40,8 @@ Examples:
   gtrace probes --asn 13335        # Filter by ASN (Cloudflare)
   gtrace probes --city London      # Filter by city
   gtrace probes --network OVH      # Filter by network name
+  gtrace probes --tag datacenter-network  # Filter by tag substring
+  gtrace probes --api-key KEY      # Higher API rate limits
   gtrace probes --json             # JSON output
   gtrace probes LINX               # Keyword search`,
 		Args: cobra.MaximumNArgs(1),
@@ -45,8 +49,10 @@ Examples:
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 
-			apiKey, _ := cmd.Flags().GetString("api-key")
-			client := globalping.NewClient(apiKey)
+			if apiKey == "" {
+				apiKey = os.Getenv("GLOBALPING_API_KEY")
+			}
+			client := newGlobalPingClient(cmd.ErrOrStderr(), apiKey)
 
 			filter := &globalping.ProbeFilter{
 				Country: country,
@@ -119,9 +125,10 @@ Examples:
 	cmd.Flags().StringVar(&city, "city", "", "Filter by city name (substring match)")
 	cmd.Flags().IntVar(&asn, "asn", 0, "Filter by ASN number")
 	cmd.Flags().StringVar(&network, "network", "", "Filter by network name (substring match)")
-	cmd.Flags().StringVar(&tag, "tag", "", "Filter by tag (e.g., datacenter)")
+	cmd.Flags().StringVar(&tag, "tag", "", "Filter by tag (case-insensitive substring match, e.g., datacenter-network, eyeball-network)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output in JSON format")
 	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum number of probes to display")
+	cmd.Flags().StringVar(&apiKey, "api-key", "", "GlobalPing API key (or set GLOBALPING_API_KEY)")
 
 	return cmd
 }

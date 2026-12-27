@@ -10,6 +10,7 @@ import (
 
 	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
+	"github.com/hervehildenbrand/gtrace/internal/globalping"
 	"github.com/hervehildenbrand/gtrace/internal/trace"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -938,5 +939,42 @@ func TestHandleMTR_ParentCancelReturnsError(t *testing.T) {
 	}
 	if !res.IsError {
 		t.Fatalf("expected IsError=true when parent context is canceled")
+	}
+}
+
+func TestDNSHelpAndMCP_NoBlacklistedResolver(t *testing.T) {
+	desc := dnsTool().Description
+	if strings.Contains(desc, "1.1.1.1") {
+		t.Errorf("MCP dns description still cites blacklisted 1.1.1.1:\n%s", desc)
+	}
+	if !strings.Contains(desc, "8.8.8.8") {
+		t.Errorf("MCP dns description should cite 8.8.8.8:\n%s", desc)
+	}
+	if _, hasMaxHops := globalPingTool().InputSchema.Properties["max_hops"]; hasMaxHops {
+		t.Error("MCP globalping tool must not expose dead max_hops parameter")
+	}
+}
+
+func TestFailedProbe_ShownAsFailed_MCP(t *testing.T) {
+	pingOut := formatPingResults([]globalping.PingProbeResult{{
+		Probe:  globalping.ProbeInfo{City: "Paris", Country: "FR"},
+		Result: globalping.PingResult{Status: "failed", RawOutput: "Network unreachable"},
+	}}, "example.com")
+	if !strings.Contains(pingOut, "Status: failed") || !strings.Contains(pingOut, "Network unreachable") {
+		t.Errorf("ping output = %q, want Status: failed and reason", pingOut)
+	}
+	if strings.Contains(pingOut, "0.0% loss") {
+		t.Errorf("failed ping must not display 0.0%% loss: %q", pingOut)
+	}
+
+	dnsOut := formatDNSResults([]globalping.DNSProbeResult{{
+		Probe:  globalping.ProbeInfo{City: "Paris", Country: "FR"},
+		Result: globalping.DNSResult{Status: "failed", RawOutput: "Resolver refused query"},
+	}}, "example.com", false)
+	if !strings.Contains(dnsOut, "Status: failed") || !strings.Contains(dnsOut, "Resolver refused query") {
+		t.Errorf("dns output = %q, want Status: failed and reason", dnsOut)
+	}
+	if strings.Contains(dnsOut, "NOERROR") {
+		t.Errorf("failed dns must not display NOERROR: %q", dnsOut)
 	}
 }

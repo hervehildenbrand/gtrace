@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"strings"
 	"time"
 
@@ -63,25 +62,31 @@ Examples:
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 
-			locations := globalping.ParseLocationStrings(from)
+			locations, err := globalping.ParseLocationStrings(from)
+			if err != nil {
+				return fmt.Errorf("invalid --from: %w", err)
+			}
 			if len(locations) > globalping.MaxLocations {
 				return fmt.Errorf("too many locations: %d (maximum %d)", len(locations), globalping.MaxLocations)
 			}
 
-			opts := globalping.MeasurementOptions{
-				Protocol: strings.ToUpper(protocol),
-				Packets:  packets,
+			reqPort := 0
+			if cmd.Flags().Changed("port") {
+				reqPort = port
 			}
-			if protocol == "tcp" && port > 0 {
-				opts.Port = port
+			reqPackets := 0
+			if cmd.Flags().Changed("packets") {
+				reqPackets = packets
 			}
-			// Only set IPVersion for hostnames — GlobalPing rejects it for IP targets
-			if net.ParseIP(target) == nil {
-				if ipv4 {
-					opts.IPVersion = 4
-				} else if ipv6 {
-					opts.IPVersion = 6
-				}
+			ipVersion := 0
+			if ipv4 {
+				ipVersion = 4
+			} else if ipv6 {
+				ipVersion = 6
+			}
+			opts, err := globalping.BuildOptions(globalping.MeasurementTypePing, target, protocol, reqPort, reqPackets, ipVersion)
+			if err != nil {
+				return err
 			}
 
 			req := &globalping.MeasurementRequest{
@@ -91,10 +96,7 @@ Examples:
 				Options:   opts,
 			}
 
-			client := globalping.NewClient(apiKey)
-			client.SetRetryCallback(func(attempt int, delay time.Duration) {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Rate limited. Retrying in %v (attempt %d/3)...\n", delay, attempt)
-			})
+			client := newGlobalPingClient(cmd.ErrOrStderr(), apiKey)
 
 			if !jsonOut {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Ping %s from %s via GlobalPing\n", target, from)
@@ -155,6 +157,13 @@ func displayPingResult(cmd *cobra.Command, pr *globalping.PingProbeResult, targe
 
 	// Target info
 	r := pr.Result
+	if r.Status != "" && r.Status != string(globalping.StatusFinished) {
+		fmt.Fprintf(w, "Status: %s\n", r.Status)
+		if r.RawOutput != "" {
+			fmt.Fprintf(w, "%s\n", strings.TrimSpace(r.RawOutput))
+		}
+		return
+	}
 	if r.ResolvedHostname != "" && r.ResolvedHostname != r.ResolvedAddress {
 		fmt.Fprintf(w, "Target: %s (%s)\n", r.ResolvedAddress, r.ResolvedHostname)
 	} else if r.ResolvedAddress != "" {

@@ -2,6 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1192,4 +1196,255 @@ func TestRootTCPDefaultPort(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRootRejectsInvalidRemoteCombos(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"monitor with from", []string{"example.com", "--monitor", "--from", "Paris", "--dry-run"}, "--monitor"},
+		{"monitor with compare", []string{"example.com", "--monitor", "--compare", "--from", "Paris", "--dry-run"}, "--monitor"},
+		{"monitor with no-local", []string{"example.com", "--monitor", "--no-local", "--from", "Paris;London", "--dry-run"}, "--monitor"},
+		{"multi-target with from", []string{"a.com", "b.com", "--from", "Paris", "--dry-run"}, "--from"},
+		{"multi-target with simple", []string{"a.com", "b.com", "--simple", "--dry-run"}, "--simple"},
+		{"multi-target with monitor", []string{"a.com", "b.com", "--monitor", "--dry-run"}, "--monitor"},
+		{"multi-target with output", []string{"a.com", "b.com", "-o", "out.json", "--dry-run"}, "-o"},
+		{"explicit max-hops with from", []string{"example.com", "--from", "Paris", "--max-hops", "15", "--dry-run"}, "--max-hops"},
+		{"explicit packets with simple from", []string{"example.com", "--from", "Paris", "--simple", "--packets", "5", "--dry-run"}, "packets"},
+		{"mixed magic and structured without semicolon", []string{"example.com", "--from", "Paris,city:Tokyo", "--dry-run"}, ";"},
+		{"ipv6 literal mismatch", []string{"8.8.8.8", "--from", "Paris", "-6", "--dry-run"}, "IPv4"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewRootCmd("dev")
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(tt.args)
+
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected error for %v, got nil", tt.args)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tt.want)
+			}
+		})
+	}
+}
+
+func TestRemoteModes_SendPort(t *testing.T) {
+	modes := []struct {
+		name string
+		args []string
+		want int
+		key  string
+	}{
+		{"simple explicit port", []string{"example.com", "--from", "Paris", "--simple", "--protocol", "tcp", "--port", "443"}, 443, "port"},
+		{"mtr explicit port", []string{"example.com", "--from", "Paris", "--protocol", "tcp", "--port", "443"}, 443, "port"},
+		{"graph explicit port", []string{"example.com", "--from", "Paris", "--graph", "--protocol", "tcp", "--port", "443"}, 443, "port"},
+		{"compare explicit port", []string{"example.com", "--from", "Paris;London", "--no-local", "--compare", "--protocol", "tcp", "--port", "443"}, 443, "port"},
+		{"mtr omits default port", []string{"example.com", "--from", "Paris", "--protocol", "tcp"}, 0, "port"},
+		{"mtr omits default packets", []string{"example.com", "--from", "Paris"}, 0, "packets"},
+		{"mtr explicit packets", []string{"example.com", "--from", "Paris", "--packets", "5"}, 5, "packets"},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured globalping.MeasurementRequest
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == "POST" {
+					_ = json.NewDecoder(r.Body).Decode(&captured)
+					_ = json.NewEncoder(w).Encode(globalping.MeasurementResponse{ID: "m1", ProbesCount: 1})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":     "m1",
+					"status": "finished",
+					"results": []map[string]any{
+						{
+							"probe": map[string]any{"city": "Paris", "country": "FR"},
+							"result": map[string]any{
+								"status":          "finished",
+								"resolvedAddress": "203.0.113.10",
+								"hops": []map[string]any{
+									{"resolvedAddress": "203.0.113.10", "stats": map[string]any{"total": 1, "rcv": 1, "avg": 5}},
+								},
+							},
+						},
+					},
+				})
+			}))
+			defer srv.Close()
+
+			orig := newGlobalPingClient
+			newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
+				c := globalping.NewClient(apiKey)
+				c.SetBaseURL(srv.URL)
+				return c
+			}
+			defer func() { newGlobalPingClient = orig }()
+
+			cmd := NewRootCmd("dev")
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(tc.args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			got := captured.Options.Port
+			if tc.key == "packets" {
+				got = captured.Options.Packets
+			}
+			if got != tc.want {
+				t.Errorf("%s = %d, want %d (opts=%+v)", tc.key, got, tc.want, captured.Options)
+			}
+		})
+	}
+}
+
+func TestRemoteTrace_NoResults(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"simple", []string{"example.com", "--from", "Paris", "--simple"}},
+		{"mtr", []string{"example.com", "--from", "Paris"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinelPath := filepath.Join(t.TempDir(), "existing.json")
+			if err := os.WriteFile(sentinelPath, []byte("keep-me"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == "POST" {
+					_ = json.NewEncoder(w).Encode(globalping.MeasurementResponse{ID: "m1", ProbesCount: 1})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "m1", "status": "finished", "results": []any{}})
+			}))
+			defer srv.Close()
+
+			orig := newGlobalPingClient
+			newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
+				c := globalping.NewClient(apiKey)
+				c.SetBaseURL(srv.URL)
+				return c
+			}
+			defer func() { newGlobalPingClient = orig }()
+
+			cmd := NewRootCmd("dev")
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(append(tc.args, "-o", sentinelPath))
+
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), "no probe results") {
+				t.Fatalf("err = %v, want 'no probe results'", err)
+			}
+			data, _ := os.ReadFile(sentinelPath)
+			if string(data) != "keep-me" {
+				t.Errorf("existing -o file modified: got %q, want %q", string(data), "keep-me")
+			}
+		})
+	}
+}
+
+func TestProbesCmd_APIKey(t *testing.T) {
+	var receivedAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]globalping.Probe{})
+	}))
+	defer srv.Close()
+
+	orig := newGlobalPingClient
+	newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
+		c := globalping.NewClient(apiKey)
+		c.SetBaseURL(srv.URL)
+		return c
+	}
+	defer func() { newGlobalPingClient = orig }()
+
+	cmd := NewProbesCmd()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"--api-key", "test"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if receivedAuth != "Bearer test" {
+		t.Errorf("Authorization = %q, want %q", receivedAuth, "Bearer test")
+	}
+}
+
+func TestDNSHelpAndMCP_NoBlacklistedResolver(t *testing.T) {
+	cmd := NewDNSCmd()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"--help"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("dns --help failed: %v", err)
+	}
+	help := buf.String()
+	if strings.Contains(help, "1.1.1.1") {
+		t.Errorf("gtrace dns --help still cites blacklisted 1.1.1.1:\n%s", help)
+	}
+	if !strings.Contains(help, "8.8.8.8") {
+		t.Errorf("gtrace dns --help should cite 8.8.8.8:\n%s", help)
+	}
+}
+
+func TestFailedProbe_ShownAsFailed_CLI(t *testing.T) {
+	t.Run("ping", func(t *testing.T) {
+		cmd := NewPingCmd()
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		displayPingResult(cmd, &globalping.PingProbeResult{
+			Probe: globalping.ProbeInfo{City: "Paris", Country: "FR"},
+			Result: globalping.PingResult{
+				Status:    "failed",
+				RawOutput: "Network unreachable",
+			},
+		}, "example.com")
+		out := buf.String()
+		if !strings.Contains(out, "Status: failed") || !strings.Contains(out, "Network unreachable") {
+			t.Errorf("ping output = %q, want Status: failed and reason", out)
+		}
+		if strings.Contains(out, "0.0% loss") {
+			t.Errorf("failed ping must not display 0.0%% loss: %q", out)
+		}
+	})
+
+	t.Run("dns", func(t *testing.T) {
+		cmd := NewDNSCmd()
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		displayDNSResult(cmd, &globalping.DNSProbeResult{
+			Probe: globalping.ProbeInfo{City: "Paris", Country: "FR"},
+			Result: globalping.DNSResult{
+				Status:    "failed",
+				RawOutput: "Resolver refused query",
+			},
+		}, false)
+		out := buf.String()
+		if !strings.Contains(out, "Status: failed") || !strings.Contains(out, "Resolver refused query") {
+			t.Errorf("dns output = %q, want Status: failed and reason", out)
+		}
+		if strings.Contains(out, "NOERROR") {
+			t.Errorf("failed dns must not display NOERROR: %q", out)
+		}
+	})
 }
