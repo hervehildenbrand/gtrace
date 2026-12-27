@@ -301,6 +301,9 @@ func (t *TCPTracer) sendProbe(icmpConn *icmp.PacketConn, target net.IP, ttl, seq
 
 // getPort returns the TCP destination port.
 func (t *TCPTracer) getPort() int {
+	if t.config.Port <= 0 {
+		return DefaultPort(ProtocolTCP)
+	}
 	return t.config.Port
 }
 

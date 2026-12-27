@@ -135,6 +135,9 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 			if !validProtocols[cfg.Protocol] {
 				return fmt.Errorf("invalid protocol %q: must be icmp, udp, or tcp", cfg.Protocol)
 			}
+			if !cmd.Flags().Changed("port") {
+				cfg.Port = trace.DefaultPort(trace.Protocol(cfg.Protocol))
+			}
 
 			// --compare requires --from
 			if cfg.Compare && cfg.From == "" {

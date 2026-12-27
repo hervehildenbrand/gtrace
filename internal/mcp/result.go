@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/hervehildenbrand/gtrace/internal/display"
@@ -40,6 +41,26 @@ func graphResult(results []*hop.TraceResult) *mcp.CallToolResult {
 	return mcp.NewToolResultText(buf.String())
 }
 
+// tracesWrapper wraps multi-probe trace lists so MCP structuredContent is always a JSON object.
+type tracesWrapper struct {
+	Traces []*export.ExportedTrace `json:"traces"`
+}
+
+// pingResultsWrapper wraps ping results so MCP structuredContent is always a JSON object.
+type pingResultsWrapper struct {
+	Results []globalping.PingProbeResult `json:"results"`
+}
+
+// dnsResultsWrapper wraps DNS results so MCP structuredContent is always a JSON object.
+type dnsResultsWrapper struct {
+	Results []globalping.DNSProbeResult `json:"results"`
+}
+
+// probesWrapper wraps probe lists so MCP structuredContent is always a JSON object.
+type probesWrapper struct {
+	Probes []globalping.Probe `json:"probes"`
+}
+
 // globalPingResult renders multi-probe GlobalPing traces as a CallToolResult.
 func globalPingResult(results []*globalPingProbeResult, format, view string) *mcp.CallToolResult {
 	if format == "json" {
@@ -48,7 +69,7 @@ func globalPingResult(results []*globalPingProbeResult, format, view string) *mc
 			traces = append(traces, export.ConvertTrace(pr.trace))
 		}
 		summary := fmt.Sprintf("GlobalPing traceroute from %d probes", len(results))
-		return mcp.NewToolResultStructured(traces, summary)
+		return mcp.NewToolResultStructured(&tracesWrapper{Traces: traces}, summary)
 	}
 	if view == "graph" {
 		traces := make([]*hop.TraceResult, 0, len(results))
@@ -69,11 +90,49 @@ func traceSummary(tr *hop.TraceResult) string {
 	return fmt.Sprintf("Traceroute to %s (%s): %d hops, %s", tr.Target, tr.TargetIP, tr.TotalHops(), reached)
 }
 
+// mtrMeta carries run metadata for MTR text and JSON rendering.
+type mtrMeta struct {
+	target          string
+	targetIP        net.IP
+	completedCycles int
+	requestedCycles int
+	reached         bool
+	truncated       bool
+	budget          time.Duration
+}
+
+// mtrMaxTTL returns the highest TTL to display for an MTR report.
+// When the target was reached, it caps at TargetTTL (falling back to the last
+// responding TTL). When not reached, it preserves all probed TTLs.
+func mtrMaxTTL(stats map[int]*display.HopStats, meta mtrMeta) int {
+	if meta.reached {
+		if ttl := display.TargetTTL(stats, meta.targetIP); ttl > 0 {
+			return ttl
+		}
+		maxTTL := 0
+		for ttl, s := range stats {
+			if s.Recv > 0 && ttl > maxTTL {
+				maxTTL = ttl
+			}
+		}
+		return maxTTL
+	}
+	maxTTL := 0
+	for ttl := range stats {
+		if ttl > maxTTL {
+			maxTTL = ttl
+		}
+	}
+	return maxTTL
+}
+
 // mtrReport is the structured JSON shape of an MTR run.
 type mtrReport struct {
-	Target string      `json:"target"`
-	Cycles int         `json:"cycles"`
-	Hops   []mtrHopRow `json:"hops"`
+	Target        string      `json:"target"`
+	Cycles        int         `json:"cycles"`
+	ReachedTarget bool        `json:"reachedTarget"`
+	Truncated     bool        `json:"truncated"`
+	Hops          []mtrHopRow `json:"hops"`
 }
 
 // mtrHopRow mirrors the columns of formatMTRStats for one hop.
@@ -91,20 +150,19 @@ type mtrHopRow struct {
 }
 
 // mtrResult renders MTR statistics as a CallToolResult.
-func mtrResult(stats map[int]*display.HopStats, cycles int, target, format string) *mcp.CallToolResult {
+func mtrResult(stats map[int]*display.HopStats, meta mtrMeta, format string) *mcp.CallToolResult {
 	if format != "json" {
-		return mcp.NewToolResultText(formatMTRStats(stats, cycles, target))
+		return mcp.NewToolResultText(formatMTRStats(stats, meta))
 	}
 
-	// Trim trailing all-timeout hops exactly like the text formatter.
-	maxTTL := 0
-	for ttl, s := range stats {
-		if s.Recv > 0 && ttl > maxTTL {
-			maxTTL = ttl
-		}
+	maxTTL := mtrMaxTTL(stats, meta)
+	report := &mtrReport{
+		Target:        meta.target,
+		Cycles:        meta.completedCycles,
+		ReachedTarget: meta.reached,
+		Truncated:     meta.truncated,
+		Hops:          make([]mtrHopRow, 0, maxTTL),
 	}
-
-	report := &mtrReport{Target: target, Cycles: cycles, Hops: make([]mtrHopRow, 0, maxTTL)}
 	for ttl := 1; ttl <= maxTTL; ttl++ {
 		s, ok := stats[ttl]
 		if !ok {
@@ -128,15 +186,18 @@ func mtrResult(stats map[int]*display.HopStats, cycles int, target, format strin
 		report.Hops = append(report.Hops, row)
 	}
 
-	summary := fmt.Sprintf("MTR report to %s (%d cycles, %d hops)", target, cycles, len(report.Hops))
+	summary := fmt.Sprintf("MTR report to %s (%d cycles, %d hops)", meta.target, meta.completedCycles, len(report.Hops))
 	return mcp.NewToolResultStructured(report, summary)
 }
 
 // pingResult renders distributed ping results as a CallToolResult.
 func pingResult(results []globalping.PingProbeResult, target, format string) *mcp.CallToolResult {
 	if format == "json" {
+		if results == nil {
+			results = []globalping.PingProbeResult{}
+		}
 		summary := fmt.Sprintf("Ping results for %s from %d probes", target, len(results))
-		return mcp.NewToolResultStructured(results, summary)
+		return mcp.NewToolResultStructured(&pingResultsWrapper{Results: results}, summary)
 	}
 	return mcp.NewToolResultText(formatPingResults(results, target))
 }
@@ -144,8 +205,11 @@ func pingResult(results []globalping.PingProbeResult, target, format string) *mc
 // dnsResult renders distributed DNS results as a CallToolResult.
 func dnsResult(results []globalping.DNSProbeResult, target string, trace bool, format string) *mcp.CallToolResult {
 	if format == "json" {
+		if results == nil {
+			results = []globalping.DNSProbeResult{}
+		}
 		summary := fmt.Sprintf("DNS results for %s from %d probes", target, len(results))
-		return mcp.NewToolResultStructured(results, summary)
+		return mcp.NewToolResultStructured(&dnsResultsWrapper{Results: results}, summary)
 	}
 	return mcp.NewToolResultText(formatDNSResults(results, target, trace))
 }
@@ -153,7 +217,10 @@ func dnsResult(results []globalping.DNSProbeResult, target string, trace bool, f
 // probeListResult renders discovered probes as a CallToolResult.
 func probeListResult(probes []globalping.Probe, format string) *mcp.CallToolResult {
 	if format == "json" {
-		return mcp.NewToolResultStructured(probes, fmt.Sprintf("%d probes found", len(probes)))
+		if probes == nil {
+			probes = []globalping.Probe{}
+		}
+		return mcp.NewToolResultStructured(&probesWrapper{Probes: probes}, fmt.Sprintf("%d probes found", len(probes)))
 	}
 	return mcp.NewToolResultText(formatProbeList(probes))
 }

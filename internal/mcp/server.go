@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -13,7 +14,10 @@ func NewServer(version, apiKey string) *server.MCPServer {
 		server.WithToolCapabilities(false),
 	)
 
-	h := &handlers{apiKey: apiKey}
+	h := &handlers{
+		apiKey:   apiKey,
+		enricher: enrich.NewEnricher(),
+	}
 
 	s.AddTool(listProbesTool(), h.handleListProbes)
 	s.AddTool(tracerouteTool(), h.handleTraceroute)
@@ -96,7 +100,7 @@ func viewParam() mcp.ToolOption {
 
 func mtrTool() mcp.Tool {
 	return mcp.NewTool("mtr",
-		mcp.WithDescription("Run an MTR (My Traceroute) report to a target host. Combines traceroute and ping to show packet loss and latency statistics over multiple cycles. Requires root/sudo on macOS; root or CAP_NET_RAW on Linux."),
+		mcp.WithDescription("Run an MTR (My Traceroute) report to a target host. Combines traceroute and ping to show packet loss and latency statistics over multiple cycles. Stops after 45s and returns partial progress with truncated=true if the budget expires. Requires root/sudo on macOS; root or CAP_NET_RAW on Linux."),
 		mcp.WithString("target",
 			mcp.Required(),
 			mcp.Description("Target hostname or IP address"),
@@ -106,7 +110,7 @@ func mtrTool() mcp.Tool {
 			mcp.Enum("icmp", "udp", "tcp"),
 		),
 		mcp.WithNumber("port",
-			mcp.Description("Destination port for TCP/UDP probes"),
+			mcp.Description("Destination port for TCP/UDP probes (default: 33434 for UDP, 80 for TCP)"),
 		),
 		mcp.WithNumber("max_hops",
 			mcp.Description("Maximum number of hops (default: 30)"),

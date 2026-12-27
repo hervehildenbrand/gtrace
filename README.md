@@ -130,7 +130,7 @@ sudo gtrace -6 google.com --compare --from Paris
 | `-4, --ipv4` | Force IPv4 only | false |
 | `-6, --ipv6` | Force IPv6 only | false |
 | `--protocol` | Protocol: icmp, udp, tcp | icmp |
-| `--port` | Target port (TCP/UDP) | 33434 |
+| `--port` | Target port (TCP/UDP) | 80 (TCP) / 33434 (UDP) |
 | `--max-hops` | Maximum TTL | 30 |
 | `--packets` | Probes per hop | 3 |
 | `--timeout` | Per-hop timeout | 500ms |
@@ -342,7 +342,15 @@ gtrace includes a built-in [MCP](https://modelcontextprotocol.io/) server that e
 
 ### Output Formats
 
-Every tool accepts `format: "text"` (default, human-readable) or `format: "json"`, which returns machine-readable data in the MCP result's `structuredContent` field. `traceroute` and `globalping` also accept `view: "graph"` to render the visual path graph (forks, merges, per-source strands) instead of the classic table; `view` is ignored when `format` is `json`.
+Every tool accepts `format: "text"` (default, human-readable) or `format: "json"`, which returns a JSON object in the MCP result's `structuredContent` field. List-shaped tools wrap their arrays under named keys (empty results marshal as `[]`):
+
+- `globalping`: `{"traces": [...]}`
+- `ping` and `dns`: `{"results": [...]}`
+- `list_probes`: `{"probes": [...]}`
+
+`traceroute` and `globalping` also accept `view: "graph"` to render the visual path graph (forks, merges, per-source strands) instead of the classic table; `view` is ignored when `format` is `json`.
+
+MCP `traceroute` and `mtr` default to port `80` for TCP and `33434` for UDP. MCP `mtr` stops after a 45-second budget and returns partial progress with `reachedTarget` and `truncated` fields in JSON (and summary notes in text when the target is not reached or the budget expires). `geo_lookup` returns a tool error for private IPs and lookup failures instead of `0, 0`.
 
 The `traceroute` tool's `discover_mtu` parameter runs active per-hop Path MTU Discovery (icmp/udp only): results include each hop's MTU, PMTUD black-hole flags, and the end-to-end `pathMtu`. GlobalPing probes cannot vary packet size, so the `globalping` tool does not support MTU discovery.
 

@@ -239,12 +239,11 @@ func TestGeoLookup_APIFallback_Failure(t *testing.T) {
 	lookup.apiBaseURL = srv.URL
 
 	result, err := lookup.Lookup(context.Background(), net.ParseIP("8.8.8.8"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err == nil {
+		t.Fatalf("expected error on API failure, got result %+v", result)
 	}
-	// Should return empty result on API failure, not error
-	if !result.IsEmpty() {
-		t.Errorf("expected empty result on API failure, got %+v", result)
+	if result != nil {
+		t.Errorf("expected nil result on API failure, got %+v", result)
 	}
 }
 

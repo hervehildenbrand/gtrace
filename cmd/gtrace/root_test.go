@@ -1159,3 +1159,37 @@ func TestRootCommand_RejectsInvalidCyclesCombinations(t *testing.T) {
 		t.Errorf("sentinel file content = %q, want %q", string(got), sentinelContent)
 	}
 }
+
+func TestRootTCPDefaultPort(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		wantPort int
+	}{
+		{"tcp default is 80", []string{"example.com", "--protocol", "tcp", "--dry-run"}, 80},
+		{"tcp explicit 443", []string{"example.com", "--protocol", "tcp", "--port", "443", "--dry-run"}, 443},
+		{"udp default is 33434", []string{"example.com", "--protocol", "udp", "--dry-run"}, 33434},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewRootCmd("dev")
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(tt.args)
+
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			got, err := cmd.Flags().GetInt("port")
+			if err != nil {
+				t.Fatalf("GetInt(port) failed: %v", err)
+			}
+			if got != tt.wantPort {
+				t.Errorf("port = %d, want %d", got, tt.wantPort)
+			}
+		})
+	}
+}
