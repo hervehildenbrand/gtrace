@@ -551,7 +551,7 @@ func TestUpdateMCPRateLimitFlags(t *testing.T) {
 		stats[3].AddProbe(net.ParseIP("10.0.0.3"), time.Millisecond)
 	}
 
-	updateMCPRateLimitFlags(stats)
+	display.UpdateRateLimitFlags(stats, 0)
 
 	if stats[1].RateLimited {
 		t.Error("hop 1 should NOT be rate limited")
@@ -581,7 +581,7 @@ func TestUpdateMCPRateLimitFlags_RealLoss(t *testing.T) {
 		stats[3].AddTimeout()
 	}
 
-	updateMCPRateLimitFlags(stats)
+	display.UpdateRateLimitFlags(stats, 0)
 
 	if stats[2].RateLimited {
 		t.Error("hop 2 should NOT be rate limited when downstream also has loss")
@@ -599,7 +599,7 @@ func TestUpdateMCPECMPClassification_PerFlow(t *testing.T) {
 	stats[1].FlowPaths[1] = map[string]int{"10.0.0.1": 3}
 	stats[1].FlowPaths[2] = map[string]int{"10.0.0.2": 3}
 
-	updateMCPECMPClassification(stats)
+	display.UpdateECMPClassification(stats)
 
 	if stats[1].ECMPClassified != "per_flow" {
 		t.Errorf("expected per_flow, got %q", stats[1].ECMPClassified)
@@ -616,7 +616,7 @@ func TestUpdateMCPECMPClassification_PerPacket(t *testing.T) {
 	// A single flow hits multiple IPs — per-packet load balancing
 	stats[1].FlowPaths[1] = map[string]int{"10.0.0.1": 2, "10.0.0.2": 1}
 
-	updateMCPECMPClassification(stats)
+	display.UpdateECMPClassification(stats)
 
 	if stats[1].ECMPClassified != "per_packet" {
 		t.Errorf("expected per_packet, got %q", stats[1].ECMPClassified)
@@ -629,7 +629,7 @@ func TestUpdateMCPECMPClassification_NoECMP(t *testing.T) {
 	}
 	stats[1].AddProbe(net.ParseIP("10.0.0.1"), time.Millisecond)
 
-	updateMCPECMPClassification(stats)
+	display.UpdateECMPClassification(stats)
 
 	if stats[1].ECMPClassified != "" {
 		t.Errorf("expected empty, got %q", stats[1].ECMPClassified)

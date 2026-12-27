@@ -81,18 +81,7 @@ func (l *GeoLookup) Lookup(ctx context.Context, ip net.IP) (*GeoResult, error) {
 		return &GeoResult{}, nil
 	}
 
-	// Try database lookup first if available
-	if l.dbPath != "" {
-		if _, err := os.Stat(l.dbPath); err == nil {
-			result, err := l.lookupFromDB(ip)
-			if err == nil {
-				return result, nil
-			}
-			// Fall through to API on DB error
-		}
-	}
-
-	// Fallback to ip-api.com
+	// Lookup via ip-api.com (local MMDB lookup is not implemented).
 	result, err := l.lookupAPI(ctx, ip)
 	if err != nil {
 		return nil, err
@@ -150,12 +139,6 @@ func (l *GeoLookup) lookupAPI(ctx context.Context, ip net.IP) (*GeoResult, error
 		Longitude:   apiResp.Lon,
 		Timezone:    hop.CleanText(apiResp.Timezone),
 	}, nil
-}
-
-// lookupFromDB looks up IP in MaxMind database.
-func (l *GeoLookup) lookupFromDB(ip net.IP) (*GeoResult, error) {
-	// Placeholder for MaxMind database lookup
-	return nil, errors.New("database lookup not implemented")
 }
 
 // HasDatabase returns true if a GeoIP database is available.

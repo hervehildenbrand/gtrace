@@ -808,48 +808,6 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 	return nil, nil
 }
 
-// runLocalTraceWithTUI runs a trace with the interactive TUI display (legacy single-shot).
-func runLocalTraceWithTUI(ctx context.Context, cmd *cobra.Command, cfg *Config, tracer trace.Tracer, enricher enrich.EnricherInterface, targetIP net.IP) (*hop.TraceResult, error) {
-	hopChan := make(chan *hop.Hop, 100)
-	doneChan := make(chan bool, 1)
-
-	// Run trace in background
-	var result *hop.TraceResult
-	var traceErr error
-
-	go func() {
-		defer close(hopChan)
-
-		callback := func(h *hop.Hop) {
-			// Enrich the hop before sending to TUI
-			if enricher != nil {
-				enricher.EnrichHop(ctx, h)
-			}
-			hopChan <- h
-		}
-
-		result, traceErr = tracer.Trace(ctx, targetIP, callback)
-
-		if result != nil {
-			doneChan <- result.ReachedTarget
-		} else {
-			doneChan <- false
-		}
-		close(doneChan)
-	}()
-
-	// Run TUI (blocks until user quits)
-	if err := display.RunTUI(cfg.Target, targetIP.String(), hopChan, doneChan); err != nil {
-		return nil, fmt.Errorf("TUI error: %w", err)
-	}
-
-	if traceErr != nil {
-		return nil, fmt.Errorf("trace failed: %w", traceErr)
-	}
-
-	return result, nil
-}
-
 // runLocalTraceSimple runs a trace with simple text output.
 func runLocalTraceSimple(ctx context.Context, cmd *cobra.Command, cfg *Config, tracer trace.Tracer, enricher enrich.EnricherInterface, targetIP net.IP) (*hop.TraceResult, error) {
 	// Create renderer

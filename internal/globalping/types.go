@@ -803,6 +803,26 @@ type DNSResult struct {
 	Timings        DNSTiming   `json:"timings"`
 }
 
+// DNSStatusCodeName returns a human-readable name for a DNS RCODE.
+func DNSStatusCodeName(code int) string {
+	switch code {
+	case 0:
+		return "NOERROR"
+	case 1:
+		return "FORMERR"
+	case 2:
+		return "SERVFAIL"
+	case 3:
+		return "NXDOMAIN"
+	case 4:
+		return "NOTIMP"
+	case 5:
+		return "REFUSED"
+	default:
+		return fmt.Sprintf("RCODE%d", code)
+	}
+}
+
 // DNSTraceHop represents a single hop in a DNS delegation trace.
 type DNSTraceHop struct {
 	Resolver string      `json:"resolver"`

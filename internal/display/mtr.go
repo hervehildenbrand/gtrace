@@ -793,60 +793,12 @@ func (m *MTRModel) renderStatusBar(orderedStats []*HopStats) string {
 
 // updateRateLimitFlags recalculates rate-limit detection for visible hops. Must be called with lock held.
 func (m *MTRModel) updateRateLimitFlags() {
-	limit := TargetTTL(m.stats, net.ParseIP(m.targetIP))
-
-	// Find the max visible TTL with responses
-	maxTTL := 0
-	for ttl, s := range m.stats {
-		if limit > 0 && ttl > limit {
-			s.RateLimited = false
-			continue
-		}
-		if s.Recv > 0 && ttl > maxTTL {
-			maxTTL = ttl
-		}
-	}
-
-	for ttl, s := range m.stats {
-		if limit > 0 && ttl > limit {
-			s.RateLimited = false
-			continue
-		}
-		loss := s.LossPercent()
-		if loss <= 10 {
-			s.RateLimited = false
-			continue
-		}
-
-		// Calculate average downstream loss across visible hops only
-		var downstreamLoss float64
-		var count int
-		for t := ttl + 1; t <= maxTTL; t++ {
-			ds, ok := m.stats[t]
-			if !ok || ds.Recv == 0 {
-				continue
-			}
-			downstreamLoss += ds.LossPercent()
-			count++
-		}
-
-		if count == 0 {
-			s.RateLimited = false
-			continue
-		}
-
-		avgDownstream := downstreamLoss / float64(count)
-		s.RateLimited = (loss - avgDownstream) > 15
-	}
+	UpdateRateLimitFlags(m.stats, TargetTTL(m.stats, net.ParseIP(m.targetIP)))
 }
 
 // updateECMPClassification reclassifies ECMP type for all hops. Must be called with lock held.
 func (m *MTRModel) updateECMPClassification() {
-	for _, s := range m.stats {
-		if s.HasECMP() && len(s.FlowPaths) > 0 {
-			s.ECMPClassified = classifyECMP(s.FlowPaths)
-		}
-	}
+	UpdateECMPClassification(m.stats)
 }
 
 // TargetTTL returns the smallest TTL whose LastIP equals target, or 0 if none match.
@@ -974,33 +926,6 @@ func RunMTR(target, targetIP string, events <-chan tea.Msg, paused *atomic.Bool)
 		return finalView, err
 	}
 	return finalView, runErr
-}
-
-// classifyECMP determines whether ECMP load balancing is per-flow or per-packet.
-// Returns "per_flow", "per_packet", or "" (unknown/no data).
-func classifyECMP(flowPaths map[int]map[string]int) string {
-	if len(flowPaths) == 0 {
-		return ""
-	}
-
-	for _, ipCounts := range flowPaths {
-		if len(ipCounts) > 1 {
-			return "per_packet"
-		}
-	}
-
-	allIPs := make(map[string]bool)
-	for _, ipCounts := range flowPaths {
-		for ip := range ipCounts {
-			allIPs[ip] = true
-		}
-	}
-
-	if len(allIPs) > 1 && len(flowPaths) > 1 {
-		return "per_flow"
-	}
-
-	return ""
 }
 
 const defaultEnrichWorkers = 8

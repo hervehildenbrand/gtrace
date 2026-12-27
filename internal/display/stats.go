@@ -260,3 +260,99 @@ func (s *HopStats) SortedIPs() []IPInfo {
 
 	return result
 }
+
+// DetectRateLimiting identifies hops likely rate-limiting ICMP responses
+// rather than experiencing real packet loss. When maxTTL > 0, hops beyond
+// maxTTL are ignored; when maxTTL <= 0, all hops are inspected.
+func DetectRateLimiting(stats map[int]*HopStats, maxTTL int) map[int]bool {
+	result := make(map[int]bool)
+
+	effectiveMax := 0
+	for ttl, s := range stats {
+		if s == nil || (maxTTL > 0 && ttl > maxTTL) {
+			continue
+		}
+		if s.Recv > 0 && ttl > effectiveMax {
+			effectiveMax = ttl
+		}
+	}
+
+	for ttl, s := range stats {
+		if s == nil || (maxTTL > 0 && ttl > maxTTL) {
+			continue
+		}
+		loss := s.LossPercent()
+		if loss <= 10 {
+			continue
+		}
+
+		var downstreamLoss float64
+		var count int
+		for t := ttl + 1; t <= effectiveMax; t++ {
+			ds, ok := stats[t]
+			if !ok || ds == nil || ds.Recv == 0 {
+				continue
+			}
+			downstreamLoss += ds.LossPercent()
+			count++
+		}
+		if count == 0 {
+			continue
+		}
+
+		if loss-downstreamLoss/float64(count) > 15 {
+			result[ttl] = true
+		}
+	}
+
+	return result
+}
+
+// UpdateRateLimitFlags recalculates RateLimited on every hop in stats.
+// When maxTTL > 0, hops beyond maxTTL are ignored and cleared to false.
+func UpdateRateLimitFlags(stats map[int]*HopStats, maxTTL int) {
+	flagged := DetectRateLimiting(stats, maxTTL)
+	for ttl, s := range stats {
+		if s == nil {
+			continue
+		}
+		s.RateLimited = flagged[ttl]
+	}
+}
+
+// ClassifyECMP determines whether ECMP load balancing is per-flow or per-packet.
+// flowPaths maps flowID to (IP string to hit count).
+// Returns "per_packet", "per_flow", or "" when indeterminate.
+func ClassifyECMP(flowPaths map[int]map[string]int) string {
+	if len(flowPaths) == 0 {
+		return ""
+	}
+
+	for _, ipCounts := range flowPaths {
+		if len(ipCounts) > 1 {
+			return "per_packet"
+		}
+	}
+
+	allIPs := make(map[string]bool)
+	for _, ipCounts := range flowPaths {
+		for ip := range ipCounts {
+			allIPs[ip] = true
+		}
+	}
+
+	if len(allIPs) > 1 && len(flowPaths) > 1 {
+		return "per_flow"
+	}
+
+	return ""
+}
+
+// UpdateECMPClassification updates ECMPClassified for hops exhibiting ECMP with recorded flows.
+func UpdateECMPClassification(stats map[int]*HopStats) {
+	for _, s := range stats {
+		if s != nil && s.HasECMP() && len(s.FlowPaths) > 0 {
+			s.ECMPClassified = ClassifyECMP(s.FlowPaths)
+		}
+	}
+}
