@@ -190,11 +190,9 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 	}
 
 	ct := trace.NewContinuousTracer(cfg, tracer, interval)
+	ct.Cycles = cycles
 	stats := make(map[int]*display.HopStats)
 	completedCycles := 0
-
-	mtrCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	probeCallback := func(pr trace.ProbeResult) {
 		s, ok := stats[pr.TTL]
@@ -235,13 +233,10 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 
 	cycleCallback := func(cycle int, reached bool) {
 		completedCycles = cycle
-		if cycle >= cycles {
-			cancel()
-		}
 	}
 
-	err = ct.Run(mtrCtx, targetIP, probeCallback, cycleCallback)
-	if err != nil && mtrCtx.Err() == nil {
+	err = ct.Run(ctx, targetIP, probeCallback, cycleCallback)
+	if err != nil && ctx.Err() == nil {
 		return mcp.NewToolResultError(fmt.Sprintf("MTR failed: %v", err)), nil
 	}
 

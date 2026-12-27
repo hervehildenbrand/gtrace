@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -38,6 +39,12 @@ type CycleCompleteMsg struct {
 // TickMsg is sent periodically to refresh the display.
 type TickMsg struct{}
 
+// RunDoneMsg is sent when a tracer goroutine finishes.
+type RunDoneMsg struct {
+	TargetIndex int
+	Err         error
+}
+
 // DisplayMode controls how hosts are shown in the display.
 type DisplayMode int
 
@@ -52,23 +59,26 @@ const (
 
 // MTRModel is the Bubbletea model for the MTR-style continuous TUI.
 type MTRModel struct {
-	mu          sync.RWMutex
-	target      string
-	targetIP    string
-	stats       map[int]*HopStats // Keyed by TTL
-	maxTTL      int               // Highest TTL seen
-	cycles      int
-	running     bool
-	paused      bool
-	interval    time.Duration
-	startTime   time.Time
-	spinner     spinner.Model
-	width       int
-	height      int
-	displayMode DisplayMode // Toggle between hostname/IP display
-	showECMP    bool        // Toggle ECMP sub-row expansion
-	isIPv6      bool        // Track if target is IPv6 for column sizing
-	resetChan   chan<- struct{}
+	mu              sync.RWMutex
+	target          string
+	targetIP        string
+	stats           map[int]*HopStats // Keyed by TTL
+	maxTTL          int               // Highest TTL seen
+	cycles          int
+	cycleOffset     int
+	lastTracerCycle int
+	running         bool
+	paused          bool
+	pausedAtomic    *atomic.Bool
+	err             error
+	interval        time.Duration
+	startTime       time.Time
+	spinner         spinner.Model
+	width           int
+	height          int
+	displayMode     DisplayMode // Toggle between hostname/IP display
+	showECMP        bool        // Toggle ECMP sub-row expansion
+	isIPv6          bool        // Track if target is IPv6 for column sizing
 }
 
 // NewMTRModel creates a new MTR model.
@@ -105,26 +115,21 @@ func (m *MTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":
+			m.mu.Lock()
 			m.running = false
+			m.mu.Unlock()
 			return m, tea.Quit
 		case "p":
 			m.mu.Lock()
 			m.paused = !m.paused
+			if m.pausedAtomic != nil {
+				m.pausedAtomic.Store(m.paused)
+			}
 			m.mu.Unlock()
 		case "r":
 			m.mu.Lock()
-			m.stats = make(map[int]*HopStats)
-			m.maxTTL = 0
-			m.cycles = 0
-			m.startTime = time.Now()
-			resetChan := m.resetChan
+			m.resetLocked()
 			m.mu.Unlock()
-			if resetChan != nil {
-				select {
-				case resetChan <- struct{}{}:
-				default:
-				}
-			}
 		case "n":
 			// Toggle display mode (like real mtr)
 			m.mu.Lock()
@@ -145,10 +150,17 @@ func (m *MTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case CycleCompleteMsg:
 		m.mu.Lock()
-		m.cycles = msg.Cycle
+		m.applyCycleCompleteLocked(msg.Cycle)
 		m.updateRateLimitFlags()
 		m.updateECMPClassification()
 		m.mu.Unlock()
+
+	case RunDoneMsg:
+		m.mu.Lock()
+		m.running = false
+		m.err = msg.Err
+		m.mu.Unlock()
+		return m, tea.Quit
 
 	case TickMsg:
 		// Just refresh display
@@ -776,35 +788,69 @@ func (m *MTRModel) IsPaused() bool {
 	return m.paused
 }
 
-// RunMTR runs the MTR TUI program.
-func RunMTR(target, targetIP string, resultChan <-chan ProbeResultMsg, cycleChan <-chan CycleCompleteMsg, doneChan <-chan struct{}, resetChan chan<- struct{}) error {
+// resetLocked clears hop stats and resets the displayed cycle count. Must be called with lock held.
+func (m *MTRModel) resetLocked() {
+	m.stats = make(map[int]*HopStats)
+	m.maxTTL = 0
+	m.cycleOffset = m.lastTracerCycle
+	m.cycles = 0
+	m.startTime = time.Now()
+}
+
+// applyCycleCompleteLocked updates the displayed cycle count relative to any reset offset. Must be called with lock held.
+func (m *MTRModel) applyCycleCompleteLocked(cycle int) {
+	if cycle <= 0 {
+		m.cycles++
+		return
+	}
+	if cycle <= m.cycleOffset {
+		m.cycleOffset = 0
+	}
+	m.lastTracerCycle = cycle
+	m.cycles = cycle - m.cycleOffset
+}
+
+// RunMTR runs the MTR TUI program using a single ordered event channel and shared pause flag.
+func RunMTR(target, targetIP string, events <-chan tea.Msg, paused *atomic.Bool) (finalView string, err error) {
 	model := NewMTRModel(target, targetIP)
-	model.resetChan = resetChan
+	model.pausedAtomic = paused
+	if paused != nil {
+		model.paused = paused.Load()
+	}
 
 	p := tea.NewProgram(model)
 
-	// Goroutine to receive results
-	go func() {
-		for {
-			select {
-			case result, ok := <-resultChan:
-				if !ok {
+	done := make(chan struct{})
+	if events != nil {
+		go func() {
+			for {
+				select {
+				case msg, ok := <-events:
+					if !ok {
+						return
+					}
+					p.Send(msg)
+				case <-done:
 					return
 				}
-				p.Send(result)
-			case cycle, ok := <-cycleChan:
-				if !ok {
-					return
-				}
-				p.Send(cycle)
-			case <-doneChan:
-				return
 			}
-		}
-	}()
+		}()
+	}
 
-	_, err := p.Run()
-	return err
+	finalModel, err := p.Run()
+	close(done)
+
+	var runErr error
+	if fm, ok := finalModel.(*MTRModel); ok {
+		finalView = fm.View()
+		fm.mu.RLock()
+		runErr = fm.err
+		fm.mu.RUnlock()
+	}
+	if err != nil {
+		return finalView, err
+	}
+	return finalView, runErr
 }
 
 // classifyECMP determines whether ECMP load balancing is per-flow or per-packet.

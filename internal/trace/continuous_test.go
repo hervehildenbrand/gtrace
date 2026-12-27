@@ -360,7 +360,14 @@ func TestContinuousTracer_Run_ErrorWaitsInterval(t *testing.T) {
 
 	mockTracer := &mockContinuousTracer{
 		traceFn: func(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
-			traceCalls.Add(1)
+			if traceCalls.Add(1) == 1 {
+				result := hop.NewTraceResult(target.String(), target.String())
+				h := hop.NewHop(1)
+				h.AddProbe(net.ParseIP("192.0.2.2"), 1*time.Millisecond)
+				result.AddHop(h)
+				result.ReachedTarget = true
+				return result, nil
+			}
 			return nil, errors.New("network is unreachable")
 		},
 	}
@@ -376,10 +383,201 @@ func TestContinuousTracer_Run_ErrorWaitsInterval(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 	}
-	if got := cycleCalls.Load(); got != 0 {
-		t.Errorf("expected cycleCallback never called on errors, got %d calls", got)
+	if got := cycleCalls.Load(); got != 1 {
+		t.Errorf("expected cycleCallback called once for initial success, got %d calls", got)
 	}
-	if got := traceCalls.Load(); got < 1 || got > 4 {
-		t.Errorf("expected bounded Trace calls in [1, 4] over 80ms with 30ms interval, got %d", got)
+	if got := traceCalls.Load(); got < 2 || got > 4 {
+		t.Errorf("expected bounded Trace calls in [2, 4] over 80ms with 30ms interval, got %d", got)
+	}
+}
+
+func TestContinuousTracer_StopsAtCycles(t *testing.T) {
+	cfg := DefaultConfig()
+	var traceCalls atomic.Int64
+	var cycles []int
+
+	mockTracer := &mockContinuousTracer{
+		traceFn: func(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
+			traceCalls.Add(1)
+			result := hop.NewTraceResult(target.String(), target.String())
+			result.ReachedTarget = true
+			return result, nil
+		},
+	}
+
+	ct := NewContinuousTracer(cfg, mockTracer, 5*time.Millisecond)
+	ct.Cycles = 3
+
+	err := ct.Run(context.Background(), net.ParseIP("192.0.2.1"), nil, func(cycle int, reached bool) {
+		cycles = append(cycles, cycle)
+	})
+	if err != nil {
+		t.Fatalf("expected nil error when cycles complete, got %v", err)
+	}
+	if got := traceCalls.Load(); got != 3 {
+		t.Errorf("expected 3 trace calls, got %d", got)
+	}
+	if len(cycles) != 3 || cycles[0] != 1 || cycles[1] != 2 || cycles[2] != 3 {
+		t.Errorf("expected cycles [1 2 3], got %v", cycles)
+	}
+}
+
+func TestContinuousTracer_FirstError_Returned(t *testing.T) {
+	cfg := DefaultConfig()
+	wantErr := errors.New("operation not permitted")
+	var traceCalls atomic.Int64
+	var cycleCalls atomic.Int64
+
+	mockTracer := &mockContinuousTracer{
+		traceFn: func(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
+			traceCalls.Add(1)
+			return nil, wantErr
+		},
+	}
+
+	ct := NewContinuousTracer(cfg, mockTracer, 5*time.Second)
+
+	start := time.Now()
+	err := ct.Run(context.Background(), net.ParseIP("192.0.2.1"), nil, func(int, bool) {
+		cycleCalls.Add(1)
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected error %v, got %v", wantErr, err)
+	}
+	if got := traceCalls.Load(); got != 1 {
+		t.Errorf("expected 1 trace attempt on first-cycle error, got %d", got)
+	}
+	if got := cycleCalls.Load(); got != 0 {
+		t.Errorf("expected 0 cycle callbacks, got %d", got)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("expected immediate return on first-cycle error, took %v", elapsed)
+	}
+}
+
+func TestContinuousTracer_LaterErrors_WaitInterval(t *testing.T) {
+	cfg := DefaultConfig()
+	var traceCalls atomic.Int64
+
+	mockTracer := &mockContinuousTracer{
+		traceFn: func(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
+			if traceCalls.Add(1) == 1 {
+				result := hop.NewTraceResult(target.String(), target.String())
+				result.ReachedTarget = true
+				return result, nil
+			}
+			return nil, errors.New("temporary failure")
+		},
+	}
+
+	ct := NewContinuousTracer(cfg, mockTracer, 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	_ = ct.Run(ctx, net.ParseIP("192.0.2.1"), nil, nil)
+
+	if got := traceCalls.Load(); got > 6 {
+		t.Errorf("expected at most 6 trace calls in 100ms with 20ms interval, got %d", got)
+	}
+	if got := traceCalls.Load(); got < 2 {
+		t.Errorf("expected at least 2 trace calls, got %d", got)
+	}
+}
+
+func TestContinuousTracer_FailedCyclesAreBounded(t *testing.T) {
+	cfg := DefaultConfig()
+	transientErr := errors.New("network unreachable")
+	var traceCalls atomic.Int64
+	var cycleCalls atomic.Int64
+
+	mockTracer := &mockContinuousTracer{
+		traceFn: func(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
+			if traceCalls.Add(1) == 1 {
+				result := hop.NewTraceResult(target.String(), target.String())
+				result.ReachedTarget = true
+				return result, nil
+			}
+			return nil, transientErr
+		},
+	}
+
+	ct := NewContinuousTracer(cfg, mockTracer, 1*time.Millisecond)
+	ct.Cycles = 3
+
+	err := ct.Run(context.Background(), net.ParseIP("192.0.2.1"), nil, func(int, bool) {
+		cycleCalls.Add(1)
+	})
+	if err == nil {
+		t.Fatal("expected error after 5 consecutive failures, got nil")
+	}
+	if !errors.Is(err, transientErr) {
+		t.Errorf("expected wrapped error %v, got %v", transientErr, err)
+	}
+	if got := cycleCalls.Load(); got != 1 {
+		t.Errorf("expected only 1 successful cycle callback, got %d", got)
+	}
+	if got := traceCalls.Load(); got != 6 {
+		t.Errorf("expected 1 success + 5 consecutive failures = 6 calls, got %d", got)
+	}
+}
+
+func TestContinuousTracer_Pause(t *testing.T) {
+	cfg := DefaultConfig()
+	var paused atomic.Bool
+	paused.Store(true)
+
+	var traceCalls atomic.Int64
+	mockTracer := &mockContinuousTracer{
+		traceFn: func(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
+			traceCalls.Add(1)
+			result := hop.NewTraceResult(target.String(), target.String())
+			result.ReachedTarget = true
+			return result, nil
+		},
+	}
+
+	// Sub-check 1: while paused, no trace starts and cancelling ctx exits cleanly.
+	ct := NewContinuousTracer(cfg, mockTracer, 5*time.Millisecond)
+	ct.Paused = &paused
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	err := ct.Run(ctx, net.ParseIP("192.0.2.1"), nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded while paused, got %v", err)
+	}
+	if got := traceCalls.Load(); got != 0 {
+		t.Errorf("expected 0 trace calls while paused, got %d", got)
+	}
+
+	// Sub-check 2: unpausing resumes cycles and completes.
+	ct2 := NewContinuousTracer(cfg, mockTracer, 5*time.Millisecond)
+	ct2.Paused = &paused
+	ct2.Cycles = 2
+
+	done := make(chan error, 1)
+	go func() {
+		done <- ct2.Run(context.Background(), net.ParseIP("192.0.2.1"), nil, nil)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if got := traceCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 trace calls before unpause, got %d", got)
+	}
+
+	paused.Store(false)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil error after unpause and completing cycles, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tracer to resume after unpause")
+	}
+
+	if got := traceCalls.Load(); got != 2 {
+		t.Errorf("expected 2 trace calls after unpause, got %d", got)
 	}
 }

@@ -1,8 +1,10 @@
 package display
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -22,9 +24,12 @@ type MultiCycleCompleteMsg struct {
 
 // SplitMTRModel is a Bubbletea model that renders multiple MTR targets side-by-side.
 type SplitMTRModel struct {
-	models []*MTRModel
-	width  int
-	height int
+	models       []*MTRModel
+	width        int
+	height       int
+	pausedAtomic *atomic.Bool
+	done         []bool
+	errs         []error
 }
 
 // NewSplitMTRModel creates a split-pane model with one sub-model per target.
@@ -35,6 +40,8 @@ func NewSplitMTRModel(targets, targetIPs []string) *SplitMTRModel {
 	}
 	return &SplitMTRModel{
 		models: models,
+		done:   make([]bool, len(targets)),
+		errs:   make([]error, len(targets)),
 	}
 }
 
@@ -59,17 +66,24 @@ func (m *SplitMTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Quit
 		case "p":
+			newPaused := false
+			if len(m.models) > 0 {
+				m.models[0].mu.RLock()
+				newPaused = !m.models[0].paused
+				m.models[0].mu.RUnlock()
+			}
+			if m.pausedAtomic != nil {
+				m.pausedAtomic.Store(newPaused)
+			}
 			for _, model := range m.models {
 				model.mu.Lock()
-				model.paused = !model.paused
+				model.paused = newPaused
 				model.mu.Unlock()
 			}
 		case "r":
 			for _, model := range m.models {
 				model.mu.Lock()
-				model.stats = make(map[int]*HopStats)
-				model.maxTTL = 0
-				model.cycles = 0
+				model.resetLocked()
 				model.mu.Unlock()
 			}
 		case "n":
@@ -99,10 +113,30 @@ func (m *SplitMTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.TargetIndex >= 0 && msg.TargetIndex < len(m.models) {
 			model := m.models[msg.TargetIndex]
 			model.mu.Lock()
-			model.cycles = msg.Cycle
+			model.applyCycleCompleteLocked(msg.Cycle)
 			model.updateRateLimitFlags()
 			model.updateECMPClassification()
 			model.mu.Unlock()
+		}
+
+	case RunDoneMsg:
+		if msg.TargetIndex >= 0 && msg.TargetIndex < len(m.models) {
+			m.done[msg.TargetIndex] = true
+			m.errs[msg.TargetIndex] = msg.Err
+			m.models[msg.TargetIndex].mu.Lock()
+			m.models[msg.TargetIndex].running = false
+			m.models[msg.TargetIndex].err = msg.Err
+			m.models[msg.TargetIndex].mu.Unlock()
+		}
+		allDone := true
+		for _, d := range m.done {
+			if !d {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
+			return m, tea.Quit
 		}
 
 	case TickMsg:
@@ -251,41 +285,46 @@ func padOrTruncate(s string, width int) string {
 	return s
 }
 
-// RunSplitMTR runs the split-pane MTR TUI program.
-func RunSplitMTR(targets, targetIPs []string, resultChans []<-chan MultiProbeResultMsg, cycleChans []<-chan MultiCycleCompleteMsg, doneChan <-chan struct{}) error {
+// RunSplitMTR runs the split-pane MTR TUI program using a single ordered event channel and shared pause flag.
+func RunSplitMTR(targets, targetIPs []string, events <-chan tea.Msg, paused *atomic.Bool) (finalView string, err error) {
 	model := NewSplitMTRModel(targets, targetIPs)
+	model.pausedAtomic = paused
+	if paused != nil {
+		initial := paused.Load()
+		for _, m := range model.models {
+			m.paused = initial
+		}
+	}
 
 	p := tea.NewProgram(model)
 
-	// Goroutine to receive results from all targets
-	go func() {
-		cases := make([]struct {
-			resultCh <-chan MultiProbeResultMsg
-			cycleCh  <-chan MultiCycleCompleteMsg
-		}, len(resultChans))
-
-		for i := range resultChans {
-			cases[i].resultCh = resultChans[i]
-			cases[i].cycleCh = cycleChans[i]
-		}
-
-		// Simple fan-in using goroutines per channel
-		for i := range cases {
-			go func(idx int) {
-				for msg := range resultChans[idx] {
+	done := make(chan struct{})
+	if events != nil {
+		go func() {
+			for {
+				select {
+				case msg, ok := <-events:
+					if !ok {
+						return
+					}
 					p.Send(msg)
+				case <-done:
+					return
 				}
-			}(i)
-			go func(idx int) {
-				for msg := range cycleChans[idx] {
-					p.Send(msg)
-				}
-			}(i)
-		}
+			}
+		}()
+	}
 
-		<-doneChan
-	}()
+	finalModel, err := p.Run()
+	close(done)
 
-	_, err := p.Run()
-	return err
+	var runErr error
+	if fm, ok := finalModel.(*SplitMTRModel); ok {
+		finalView = fm.View()
+		runErr = errors.Join(fm.errs...)
+	}
+	if err != nil {
+		return finalView, err
+	}
+	return finalView, runErr
 }

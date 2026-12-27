@@ -10,9 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/internal/export"
@@ -169,6 +171,27 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 			}
 			if cfg.Graph && len(args) > 1 {
 				return fmt.Errorf("--graph supports a single target (got %d)", len(args))
+			}
+
+			// Validate --cycles bounds and mode combinations
+			if cfg.Cycles < 0 {
+				return fmt.Errorf("--cycles must be >= 0 (got %d)", cfg.Cycles)
+			}
+			if cfg.Cycles > 0 {
+				switch {
+				case cfg.Simple:
+					return fmt.Errorf("--cycles cannot be combined with --simple")
+				case cfg.Monitor:
+					return fmt.Errorf("--cycles cannot be combined with --monitor")
+				case cfg.Graph:
+					return fmt.Errorf("--cycles cannot be combined with --graph")
+				case cfg.Compare:
+					return fmt.Errorf("--cycles cannot be combined with --compare")
+				case cfg.From != "":
+					return fmt.Errorf("--cycles cannot be combined with --from")
+				case cfg.Output != "":
+					return fmt.Errorf("--cycles cannot be combined with -o/--output")
+				}
 			}
 
 			// Validate diagnostic flags
@@ -468,32 +491,25 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 
 	// Create continuous tracer
 	ct := trace.NewContinuousTracer(traceCfg, tracer, interval)
+	ct.Cycles = cfg.Cycles
+	var paused atomic.Bool
+	ct.Paused = &paused
 
-	// Create channels for TUI communication
-	resultChan := make(chan display.ProbeResultMsg, 100)
-	cycleChan := make(chan display.CycleCompleteMsg, 10)
-	doneChan := make(chan struct{})
-	resetChan := make(chan struct{}, 1)
+	mtrCtx, cancel := context.WithCancel(ctx)
+	events := make(chan tea.Msg, 128)
+	tuiDone := make(chan struct{})
+	tracerDone := make(chan struct{})
+	var traceFinished atomic.Bool
 
 	// Track enriched IPs to avoid re-enriching
 	enrichedIPs := make(map[string]bool)
-	var enrichMu sync.Mutex
 
 	// Run continuous tracer in background
 	go func() {
-		defer close(resultChan)
-		defer close(cycleChan)
+		defer close(tracerDone)
+		defer close(events)
 
 		probeCallback := func(pr trace.ProbeResult) {
-			// Drain reset signal if present
-			select {
-			case <-resetChan:
-				enrichMu.Lock()
-				enrichedIPs = make(map[string]bool)
-				enrichMu.Unlock()
-			default:
-			}
-
 			msg := display.ProbeResultMsg{
 				TTL:           pr.TTL,
 				IP:            pr.IP,
@@ -510,47 +526,49 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 			// Enrich first occurrence of each IP
 			if pr.IP != nil && enricher != nil {
 				ipStr := pr.IP.String()
-				enrichMu.Lock()
-				needsEnrich := !enrichedIPs[ipStr]
-				if needsEnrich {
+				if !enrichedIPs[ipStr] {
 					enrichedIPs[ipStr] = true
-				}
-				enrichMu.Unlock()
-
-				if needsEnrich {
-					// Create a temporary hop to get enrichment
 					h := hop.NewHop(pr.TTL)
 					h.AddProbe(pr.IP, pr.RTT)
-					enricher.EnrichHop(ctx, h)
+					enricher.EnrichHop(mtrCtx, h)
 					msg.Enrichment = h.Enrichment
 				}
 			}
 
 			select {
-			case resultChan <- msg:
-			case <-ctx.Done():
+			case events <- msg:
+			case <-mtrCtx.Done():
 			}
 		}
 
 		cycleCallback := func(cycle int, reached bool) {
 			select {
-			case cycleChan <- display.CycleCompleteMsg{Cycle: cycle, Reached: reached}:
-			case <-ctx.Done():
-			}
-
-			// Check if we've reached the cycle limit
-			if cfg.Cycles > 0 && cycle >= cfg.Cycles {
-				// Signal done via context cancellation
-				return
+			case events <- display.CycleCompleteMsg{Cycle: cycle, Reached: reached}:
+			case <-mtrCtx.Done():
 			}
 		}
 
-		ct.Run(ctx, targetIP, probeCallback, cycleCallback)
+		runErr := ct.Run(mtrCtx, targetIP, probeCallback, cycleCallback)
+		if runErr == nil {
+			traceFinished.Store(true)
+		}
+		select {
+		case events <- display.RunDoneMsg{TargetIndex: 0, Err: runErr}:
+		case <-tuiDone:
+		}
 	}()
 
-	// Run MTR TUI (blocks until user quits)
-	if err := display.RunMTR(cfg.Target, targetIP.String(), resultChan, cycleChan, doneChan, resetChan); err != nil {
-		return nil, fmt.Errorf("TUI error: %w", err)
+	// Run MTR TUI (blocks until user quits or tracer completes/errors)
+	finalView, err := display.RunMTR(cfg.Target, targetIP.String(), events, &paused)
+	close(tuiDone)
+	cancel()
+	<-tracerDone
+
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Cycles > 0 && traceFinished.Load() && finalView != "" {
+		fmt.Fprintln(cmd.OutOrStdout(), finalView)
 	}
 
 	// Return nil result for MTR mode (no single trace result)
@@ -601,21 +619,13 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 		tracers[i] = t
 	}
 
-	// Create channels
-	resultChans := make([]<-chan display.MultiProbeResultMsg, len(targets))
-	cycleChans := make([]<-chan display.MultiCycleCompleteMsg, len(targets))
-	doneChan := make(chan struct{})
-
-	writableResultChans := make([]chan display.MultiProbeResultMsg, len(targets))
-	writableCycleChans := make([]chan display.MultiCycleCompleteMsg, len(targets))
-	for i := range targets {
-		rch := make(chan display.MultiProbeResultMsg, 100)
-		cch := make(chan display.MultiCycleCompleteMsg, 10)
-		writableResultChans[i] = rch
-		writableCycleChans[i] = cch
-		resultChans[i] = rch
-		cycleChans[i] = cch
-	}
+	// Single ordered event channel and shared pause flag
+	mtrCtx, cancel := context.WithCancel(ctx)
+	events := make(chan tea.Msg, 128)
+	tuiDone := make(chan struct{})
+	tracerDone := make(chan struct{})
+	var paused atomic.Bool
+	var completedTargets atomic.Int64
 
 	// Track enriched IPs
 	enrichedIPs := make(map[string]bool)
@@ -623,15 +633,13 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 
 	// Create multi-tracer
 	mct := trace.NewMultiContinuousTracer(traceCfg, tracers, targets, interval)
+	mct.Cycles = cfg.Cycles
+	mct.Paused = &paused
 
 	// Run in background
 	go func() {
-		defer func() {
-			for i := range writableResultChans {
-				close(writableResultChans[i])
-				close(writableCycleChans[i])
-			}
-		}()
+		defer close(tracerDone)
+		defer close(events)
 
 		probeCallback := func(targetIndex int, pr trace.ProbeResult) {
 			msg := display.MultiProbeResultMsg{
@@ -663,34 +671,52 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 				if needsEnrich {
 					h := hop.NewHop(pr.TTL)
 					h.AddProbe(pr.IP, pr.RTT)
-					enricher.EnrichHop(ctx, h)
+					enricher.EnrichHop(mtrCtx, h)
 					msg.Probe.Enrichment = h.Enrichment
 				}
 			}
 
 			select {
-			case writableResultChans[targetIndex] <- msg:
-			case <-ctx.Done():
+			case events <- msg:
+			case <-mtrCtx.Done():
 			}
 		}
 
 		cycleCallback := func(targetIndex int, cycle int, reached bool) {
 			select {
-			case writableCycleChans[targetIndex] <- display.MultiCycleCompleteMsg{
+			case events <- display.MultiCycleCompleteMsg{
 				TargetIndex: targetIndex,
 				Cycle:       cycle,
 				Reached:     reached,
 			}:
-			case <-ctx.Done():
+			case <-mtrCtx.Done():
 			}
 		}
 
-		mct.Run(ctx, probeCallback, cycleCallback)
+		doneCallback := func(targetIndex int, err error) {
+			if err == nil {
+				completedTargets.Add(1)
+			}
+			select {
+			case events <- display.RunDoneMsg{TargetIndex: targetIndex, Err: err}:
+			case <-tuiDone:
+			}
+		}
+
+		mct.Run(mtrCtx, probeCallback, cycleCallback, doneCallback)
 	}()
 
 	// Run split-pane TUI
-	if err := display.RunSplitMTR(targetNames, targetIPStrs, resultChans, cycleChans, doneChan); err != nil {
-		return nil, fmt.Errorf("TUI error: %w", err)
+	finalView, err := display.RunSplitMTR(targetNames, targetIPStrs, events, &paused)
+	close(tuiDone)
+	cancel()
+	<-tracerDone
+
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Cycles > 0 && completedTargets.Load() == int64(len(targets)) && finalView != "" {
+		fmt.Fprintln(cmd.OutOrStdout(), finalView)
 	}
 
 	return nil, nil

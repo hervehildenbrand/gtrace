@@ -1,6 +1,7 @@
 package display
 
 import (
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -152,5 +153,42 @@ func TestSplitMTRModel_ResetAll(t *testing.T) {
 
 	if len(model.models[0].stats) != 0 {
 		t.Error("expected stats cleared after reset")
+	}
+}
+
+func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
+	model := NewSplitMTRModel([]string{"a", "b"}, []string{"192.0.2.1", "192.0.2.2"})
+	wantErr := errors.New("target 0 failed")
+
+	// Target 0 finishes with error; target 1 is still active.
+	updated, cmd := model.Update(RunDoneMsg{TargetIndex: 0, Err: wantErr})
+	model = updated.(*SplitMTRModel)
+	if cmd != nil {
+		t.Fatal("expected nil command when only 1 of 2 targets finished")
+	}
+
+	// Healthy target 1 keeps accepting probes and cycles.
+	updated, _ = model.Update(MultiProbeResultMsg{
+		TargetIndex: 1,
+		Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.2"), RTT: 5 * time.Millisecond},
+	})
+	model = updated.(*SplitMTRModel)
+	updated, _ = model.Update(MultiCycleCompleteMsg{TargetIndex: 1, Cycle: 1, Reached: true})
+	model = updated.(*SplitMTRModel)
+	if model.models[1].cycles != 1 {
+		t.Errorf("expected healthy target 1 cycles=1, got %d", model.models[1].cycles)
+	}
+
+	// When target 1 also finishes, model quits.
+	updated, cmd = model.Update(RunDoneMsg{TargetIndex: 1, Err: nil})
+	model = updated.(*SplitMTRModel)
+	if cmd == nil {
+		t.Fatal("expected tea.Quit command when all targets finished, got nil")
+	}
+	if cmd() != tea.Quit() {
+		t.Errorf("expected tea.Quit message from command")
+	}
+	if !errors.Is(model.errs[0], wantErr) {
+		t.Errorf("expected target 0 error %v, got %v", wantErr, model.errs[0])
 	}
 }

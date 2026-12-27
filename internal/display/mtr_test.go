@@ -1,6 +1,7 @@
 package display
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -569,5 +570,55 @@ func TestMTRModel_ECMP_WithEnrichment(t *testing.T) {
 	pe := stats.PrimaryEnrichment()
 	if pe.ASN != 100 {
 		t.Errorf("expected primary enrichment ASN 100, got %d", pe.ASN)
+	}
+}
+
+func TestMTRModel_RunDone_Quits(t *testing.T) {
+	model := NewMTRModel("example.com", "192.0.2.1")
+	wantErr := errors.New("tracer failed")
+
+	updated, cmd := model.Update(RunDoneMsg{TargetIndex: 0, Err: wantErr})
+	m := updated.(*MTRModel)
+
+	if cmd == nil {
+		t.Fatal("expected tea.Quit command on RunDoneMsg, got nil")
+	}
+	if cmd() != tea.Quit() {
+		t.Errorf("expected tea.Quit message from command")
+	}
+	if m.IsRunning() {
+		t.Error("expected running to be false after RunDoneMsg")
+	}
+	if !errors.Is(m.err, wantErr) {
+		t.Errorf("expected stored error %v, got %v", wantErr, m.err)
+	}
+}
+
+func TestMTRModel_Reset_ResetsCycleCount(t *testing.T) {
+	model := NewMTRModel("example.com", "192.0.2.1")
+	ip := net.ParseIP("192.0.2.2")
+
+	var m tea.Model = model
+	for c := 1; c <= 5; c++ {
+		m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: ip, RTT: 10 * time.Millisecond})
+		m, _ = m.Update(CycleCompleteMsg{Cycle: c, Reached: true})
+	}
+	if got := m.(*MTRModel).cycles; got != 5 {
+		t.Fatalf("expected cycles 5 before reset, got %d", got)
+	}
+
+	// Pause, press 'r' to reset, press 'r' again while paused, then resume.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if got := m.(*MTRModel).cycles; got != 0 {
+		t.Fatalf("expected cycles 0 after reset, got %d", got)
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+
+	// Next tracer cycle (6) should display as 1, never snapping back to 6.
+	m, _ = m.Update(CycleCompleteMsg{Cycle: 6, Reached: true})
+	if got := m.(*MTRModel).cycles; got != 1 {
+		t.Errorf("expected cycles 1 on next cycle after reset, got %d", got)
 	}
 }
