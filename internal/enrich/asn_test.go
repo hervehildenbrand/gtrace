@@ -162,6 +162,118 @@ func TestASNLookup_ParseRIPEResponse_ExtractsASNFromRouteObject(t *testing.T) {
 	}
 }
 
+func TestParseRIPE_Route6(t *testing.T) {
+	lookup := NewASNLookup()
+
+	response := `{
+		"objects": {
+			"object": [
+				{
+					"type": "route6",
+					"attributes": {
+						"attribute": [
+							{"name": "route6", "value": "2001:db8::/32"},
+							{"name": "descr", "value": "Example\u001b[31m IPv6"},
+							{"name": "origin", "value": "AS64496"},
+							{"name": "source", "value": "RIPE"}
+						]
+					}
+				}
+			]
+		}
+	}`
+
+	result, err := lookup.parseRIPEResponse([]byte(response))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.ASN != 64496 {
+		t.Errorf("ASN = %d, want 64496", result.ASN)
+	}
+	if result.Prefix != "2001:db8::/32" {
+		t.Errorf("Prefix = %q, want %q", result.Prefix, "2001:db8::/32")
+	}
+	if result.Name != "Example[31m IPv6" {
+		t.Errorf("Name = %q, want %q", result.Name, "Example[31m IPv6")
+	}
+}
+
+func TestASNLookup_LookupRIPE_IPv6UsesRoute6Filter(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("type-filter"); got != "route6" {
+			t.Errorf("type-filter = %q, want %q", got, "route6")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{
+			"objects": {
+				"object": [
+					{
+						"type": "route6",
+						"attributes": {
+							"attribute": [
+								{"name": "route6", "value": "2001:db8::/32"},
+								{"name": "descr", "value": "Example IPv6"},
+								{"name": "origin", "value": "AS64496"}
+							]
+						}
+					}
+				]
+			}
+		}`)
+	}))
+	defer server.Close()
+
+	lookup := NewASNLookup()
+	lookup.ripeBaseURL = server.URL
+
+	result, err := lookup.lookupRIPE(context.Background(), net.ParseIP("2001:db8::1"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.ASN != 64496 {
+		t.Errorf("ASN = %d, want 64496", result.ASN)
+	}
+}
+
+func TestASNLookup_SanitizesText(t *testing.T) {
+	lookup := NewASNLookup()
+
+	res, err := lookup.parseResponse("64496 | 203.0.113.0/24\x07 | US\x1b | arin\x7f | 2020-01-01\n")
+	if err != nil {
+		t.Fatalf("parseResponse error: %v", err)
+	}
+	if res.Prefix != "203.0.113.0/24" || res.Country != "US" || res.Registry != "arin" || res.Date != "2020-01-01" {
+		t.Errorf("unexpected sanitized ASNResult: %+v", res)
+	}
+
+	name, err := lookup.parseASNName("64496 | US | arin | 2020-01-01 | Acme\x1b[31m Corp")
+	if err != nil {
+		t.Fatalf("parseASNName error: %v", err)
+	}
+	if name != "Acme[31m Corp" {
+		t.Errorf("parseASNName = %q, want %q", name, "Acme[31m Corp")
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"status":      "success",
+			"as":          "AS64496 Acme",
+			"asname":      "Acme\x1b[31m",
+			"countryCode": "FR\x07",
+		})
+	}))
+	defer server.Close()
+	lookup.ipAPIBaseURL = server.URL
+
+	apiRes, err := lookup.lookupIPAPI(context.Background(), net.ParseIP("203.0.113.1"))
+	if err != nil {
+		t.Fatalf("lookupIPAPI error: %v", err)
+	}
+	if apiRes.Name != "Acme[31m" || apiRes.Country != "FR" {
+		t.Errorf("unexpected sanitized ip-api result: %+v", apiRes)
+	}
+}
+
 func TestASNLookup_ParseRIPEResponse_NoRouteObject(t *testing.T) {
 	lookup := NewASNLookup()
 

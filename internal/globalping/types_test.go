@@ -1,6 +1,7 @@
 package globalping
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -869,4 +870,114 @@ func TestMeasurementOptions_IPVersion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGlobalPingTypes_SanitizeControlChars(t *testing.T) {
+	t.Run("probe and traceroute JSON", func(t *testing.T) {
+		raw := `{
+			"probe": {
+				"city": "Paris\u001b[31m",
+				"country": "FR\u0007",
+				"network": "Net\u007f",
+				"tags": ["dc\u001b"]
+			},
+			"result": {
+				"status": "finished",
+				"resolvedAddress": "203.0.113.1",
+				"resolvedHostname": "target\u001b.example",
+				"hops": [
+					{
+						"resolvedAddress": "203.0.113.2",
+						"resolvedHostname": "hop\u001b.example",
+						"timings": [{"rtt": 1.5}]
+					},
+					{
+						"resolvers": [
+							{
+								"address": "203.0.113.3",
+								"hostname": "res\u009b.example",
+								"asn": 64496,
+								"network": "ASN\u0000Net",
+								"timings": [{"rtt": 2.5}]
+							}
+						]
+					}
+				]
+			}
+		}`
+		var pr ProbeResult
+		if err := json.Unmarshal([]byte(raw), &pr); err != nil {
+			t.Fatalf("unmarshal ProbeResult: %v", err)
+		}
+		if pr.Probe.City != "Paris[31m" || pr.Probe.Country != "FR" || pr.Probe.Network != "Net" || pr.Probe.Tags[0] != "dc" {
+			t.Errorf("unsanitized ProbeInfo: %+v", pr.Probe)
+		}
+		if pr.Result.ResolvedHostname != "target.example" {
+			t.Errorf("ResolvedHostname = %q, want %q", pr.Result.ResolvedHostname, "target.example")
+		}
+		tr := pr.ToTraceResult("example.com")
+		if tr.Source != "Paris[31m, FR, Net" {
+			t.Errorf("Source = %q, want %q", tr.Source, "Paris[31m, FR, Net")
+		}
+		if tr.Hops[0].Enrichment.Hostname != "hop.example" {
+			t.Errorf("hop 1 hostname = %q, want %q", tr.Hops[0].Enrichment.Hostname, "hop.example")
+		}
+		if tr.Hops[1].Enrichment.Hostname != "res.example" || tr.Hops[1].Enrichment.ASOrg != "ASNNet" {
+			t.Errorf("hop 2 enrichment = %+v, want res.example / ASNNet", tr.Hops[1].Enrichment)
+		}
+	})
+
+	t.Run("MTR and direct ToTraceResult", func(t *testing.T) {
+		pr := MTRProbeResult{
+			Probe: ProbeInfo{City: "São Paulo\x1b", Country: "BR\x07", Network: "ISP\r\n"},
+			Result: MTRResult{
+				Status:          "finished",
+				ResolvedAddress: "203.0.113.10",
+				Hops: []MTRHop{
+					{ResolvedAddress: "203.0.113.10", ResolvedHostname: "東京\x1b.jp", ASN: []uint32{64496}},
+				},
+			},
+		}
+		tr := pr.ToTraceResult("example.jp")
+		if tr.Source != "São Paulo, BR, ISP" {
+			t.Errorf("Source = %q, want %q", tr.Source, "São Paulo, BR, ISP")
+		}
+		if tr.Hops[0].Enrichment.Hostname != "東京.jp" {
+			t.Errorf("Hostname = %q, want %q", tr.Hops[0].Enrichment.Hostname, "東京.jp")
+		}
+	})
+
+	t.Run("ping and DNS raw output", func(t *testing.T) {
+		var pingRes PingResult
+		if err := json.Unmarshal([]byte(`{"status":"failed","rawOutput":"bad\u001b\nerror\r"}`), &pingRes); err != nil {
+			t.Fatalf("unmarshal PingResult: %v", err)
+		}
+		if pingRes.RawOutput != "baderror" {
+			t.Errorf("PingResult.RawOutput = %q, want %q", pingRes.RawOutput, "baderror")
+		}
+
+		var dnsErrRes DNSResult
+		if err := json.Unmarshal([]byte(`{"status":"failed","rawOutput":"refused\u001b\nline2"}`), &dnsErrRes); err != nil {
+			t.Fatalf("unmarshal failed DNSResult: %v", err)
+		}
+		if dnsErrRes.RawOutput != "refusedline2" {
+			t.Errorf("failed DNSResult.RawOutput = %q, want %q", dnsErrRes.RawOutput, "refusedline2")
+		}
+
+		var dnsTraceRes DNSResult
+		if err := json.Unmarshal([]byte(`{"status":"finished","rawOutput":"line1\u001b\nline2\r\n"}`), &dnsTraceRes); err != nil {
+			t.Fatalf("unmarshal finished DNSResult: %v", err)
+		}
+		if dnsTraceRes.RawOutput != "line1\nline2\n" {
+			t.Errorf("finished DNSResult.RawOutput = %q, want %q", dnsTraceRes.RawOutput, "line1\nline2\n")
+		}
+
+		var traceRes DNSTraceResult
+		if err := json.Unmarshal([]byte(`{"status":"finished","rawOutput":"hop1\u001b\nhop2\r\n"}`), &traceRes); err != nil {
+			t.Fatalf("unmarshal DNSTraceResult: %v", err)
+		}
+		if traceRes.RawOutput != "hop1\nhop2\n" {
+			t.Errorf("DNSTraceResult.RawOutput = %q, want %q", traceRes.RawOutput, "hop1\nhop2\n")
+		}
+	})
 }

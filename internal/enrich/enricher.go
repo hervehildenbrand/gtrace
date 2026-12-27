@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 
@@ -54,73 +55,98 @@ func (e *Enricher) EnrichIP(ctx context.Context, ip net.IP) (*hop.Enrichment, er
 		return cached, nil
 	}
 
-	result := &hop.Enrichment{}
-	var wg sync.WaitGroup
-	var mu sync.Mutex
+	var (
+		wg        sync.WaitGroup
+		asnResult *ASNResult
+		asnErr    error
+		geoResult *GeoResult
+		geoErr    error
+		ixResult  *IXResult
+		ixErr     error
+		hostname  string
+		rdnsErr   error
+	)
 
-	// ASN lookup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		asnResult, err := e.asn.Lookup(ctx, ip)
-		if err == nil && asnResult != nil {
-			mu.Lock()
-			result.ASN = asnResult.ASN
-			result.ASOrg = asnResult.Name
-			if result.Country == "" {
-				result.Country = asnResult.Country
-			}
-			mu.Unlock()
-		}
-	}()
+	// Run enabled lookups concurrently and merge deterministically after Wait.
+	if e.asn != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			asnResult, asnErr = e.asn.Lookup(ctx, ip)
+		}()
+	}
 
-	// GeoIP lookup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		geoResult, err := e.geo.Lookup(ctx, ip)
-		if err == nil && geoResult != nil && !geoResult.IsEmpty() {
-			mu.Lock()
-			if geoResult.City != "" {
-				result.City = geoResult.City
-			}
-			if geoResult.Country != "" && result.Country == "" {
-				result.Country = geoResult.Country
-			}
-			mu.Unlock()
-		}
-	}()
+	if e.geo != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			geoResult, geoErr = e.geo.Lookup(ctx, ip)
+		}()
+	}
 
-	// IX lookup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ixResult, err := e.ix.Lookup(ctx, ip)
-		if err == nil && ixResult != nil && ixResult.IsIX() {
-			mu.Lock()
-			result.IX = ixResult.Name
-			mu.Unlock()
-		}
-	}()
+	if e.ix != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ixResult, ixErr = e.ix.Lookup(ctx, ip)
+		}()
+	}
 
-	// Reverse DNS lookup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		hostname, err := e.rdns.Lookup(ctx, ip)
-		if err == nil && hostname != "" {
-			mu.Lock()
-			result.Hostname = hostname
-			mu.Unlock()
-		}
-	}()
+	if e.rdns != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hostname, rdnsErr = e.rdns.Lookup(ctx, ip)
+		}()
+	}
 
 	wg.Wait()
 
-	// Cache the result
-	e.cache.Set(key, result)
+	result := &hop.Enrichment{}
+	if asnErr == nil && asnResult != nil {
+		result.ASN = asnResult.ASN
+		result.ASOrg = hop.CleanText(asnResult.Name)
+		result.Country = hop.CleanText(asnResult.Country)
+	}
+	// GeoIP country takes precedence over ASN country.
+	if geoErr == nil && geoResult != nil && !geoResult.IsEmpty() {
+		if geoResult.City != "" {
+			result.City = hop.CleanText(geoResult.City)
+		}
+		if geoResult.Country != "" {
+			result.Country = hop.CleanText(geoResult.Country)
+		}
+	}
+	if ixErr == nil && ixResult != nil && ixResult.IsIX() {
+		result.IX = hop.CleanText(ixResult.Name)
+	}
+	if rdnsErr == nil && hostname != "" {
+		result.Hostname = hop.CleanText(hostname)
+	}
+
+	// Cache only when context is still live and no lookup failed.
+	// NXDOMAIN and private-IP skips are valid negative lookups, not failures.
+	failed := ctx.Err() != nil ||
+		isLookupFailure(asnErr, true) ||
+		isLookupFailure(geoErr, false) ||
+		isLookupFailure(ixErr, false) ||
+		isLookupFailure(rdnsErr, false)
+	if !failed {
+		e.cache.Set(key, result)
+	}
 
 	return result, nil
+}
+
+func isLookupFailure(err error, allowPrivate bool) bool {
+	if err == nil {
+		return false
+	}
+	if allowPrivate && errors.Is(err, errPrivateIP) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	return !(errors.As(err, &dnsErr) && dnsErr.IsNotFound)
 }
 
 // EnrichHop enriches a hop with ASN, hostname, etc.

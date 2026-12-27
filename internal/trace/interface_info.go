@@ -36,7 +36,7 @@ func convertInterfaceInfo(ext *icmp.InterfaceInfo) *hop.InterfaceInfo {
 	}
 	var name string
 	if ext.Interface != nil {
-		name = ext.Interface.Name
+		name = hop.CleanText(ext.Interface.Name)
 	}
 	var ip net.IP
 	if ext.Addr != nil {

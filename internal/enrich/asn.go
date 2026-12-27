@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
 // ASNResult contains the result of an ASN lookup.
@@ -26,17 +28,21 @@ type ASNResult struct {
 
 // ASNLookup performs ASN lookups via Team Cymru DNS.
 type ASNLookup struct {
-	resolver    *net.Resolver
-	ripeBaseURL string // Base URL for RIPE REST DB (overridable for testing)
+	resolver     *net.Resolver
+	ipAPIBaseURL string // Base URL for ip-api.com (overridable for testing)
+	ripeBaseURL  string // Base URL for RIPE REST DB (overridable for testing)
 }
 
 const defaultRIPEBaseURL = "https://rest.db.ripe.net"
 
+var errPrivateIP = errors.New("private IP address")
+
 // NewASNLookup creates a new ASN lookup instance.
 func NewASNLookup() *ASNLookup {
 	return &ASNLookup{
-		resolver:    net.DefaultResolver,
-		ripeBaseURL: defaultRIPEBaseURL,
+		resolver:     net.DefaultResolver,
+		ipAPIBaseURL: defaultGeoAPIBaseURL,
+		ripeBaseURL:  defaultRIPEBaseURL,
 	}
 }
 
@@ -50,7 +56,7 @@ func (l *ASNLookup) Lookup(ctx context.Context, ip net.IP) (*ASNResult, error) {
 
 	// Skip private IPs
 	if IsPrivateIP(ip) {
-		return nil, errors.New("private IP address")
+		return nil, errPrivateIP
 	}
 
 	// Try Team Cymru DNS first
@@ -58,11 +64,17 @@ func (l *ASNLookup) Lookup(ctx context.Context, ip net.IP) (*ASNResult, error) {
 	if err == nil && result.ASN > 0 {
 		return result, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Fallback to ip-api.com for better coverage (supports IPv6)
 	result, err = l.lookupIPAPI(ctx, ip)
 	if err == nil && result.ASN > 0 {
 		return result, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Second fallback: RIPE REST DB for IPs not in BGP tables
@@ -115,7 +127,7 @@ type ipAPIResponse struct {
 
 // lookupIPAPI performs ASN lookup via ip-api.com (fallback).
 func (l *ASNLookup) lookupIPAPI(ctx context.Context, ip net.IP) (*ASNResult, error) {
-	url := fmt.Sprintf("http://ip-api.com/json/%s?fields=status,as,asname,isp,org,countryCode", ip.String())
+	url := fmt.Sprintf("%s/json/%s?fields=status,as,asname,isp,org,countryCode", l.ipAPIBaseURL, ip.String())
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -161,8 +173,8 @@ func (l *ASNLookup) lookupIPAPI(ctx context.Context, ip net.IP) (*ASNResult, err
 
 	return &ASNResult{
 		ASN:     asn,
-		Name:    name,
-		Country: apiResp.Country,
+		Name:    hop.CleanText(name),
+		Country: hop.CleanText(apiResp.Country),
 	}, nil
 }
 
@@ -239,16 +251,16 @@ func (l *ASNLookup) parseResponse(response string) (*ASNResult, error) {
 	}
 
 	if len(parts) > 1 {
-		result.Prefix = strings.TrimSpace(parts[1])
+		result.Prefix = hop.CleanText(strings.TrimSpace(parts[1]))
 	}
 	if len(parts) > 2 {
-		result.Country = strings.TrimSpace(parts[2])
+		result.Country = hop.CleanText(strings.TrimSpace(parts[2]))
 	}
 	if len(parts) > 3 {
-		result.Registry = strings.TrimSpace(parts[3])
+		result.Registry = hop.CleanText(strings.TrimSpace(parts[3]))
 	}
 	if len(parts) > 4 {
-		result.Date = strings.TrimSpace(parts[4])
+		result.Date = hop.CleanText(strings.TrimSpace(parts[4]))
 	}
 
 	return result, nil
@@ -287,7 +299,7 @@ func (l *ASNLookup) parseASNName(response string) (string, error) {
 		return "", fmt.Errorf("invalid response format: %q", response)
 	}
 
-	return strings.TrimSpace(parts[4]), nil
+	return hop.CleanText(strings.TrimSpace(parts[4])), nil
 }
 
 // ripeDBResponse represents the RIPE REST Database JSON response.
@@ -308,8 +320,12 @@ type ripeDBResponse struct {
 // lookupRIPE performs ASN lookup via the RIPE REST Database.
 // Searches for route objects that contain the origin ASN.
 func (l *ASNLookup) lookupRIPE(ctx context.Context, ip net.IP) (*ASNResult, error) {
-	url := fmt.Sprintf("%s/search.json?query-string=%s&type-filter=route&flags=no-referenced&flags=no-irt",
-		l.ripeBaseURL, ip.String())
+	routeType := "route"
+	if ip.To4() == nil {
+		routeType = "route6"
+	}
+	url := fmt.Sprintf("%s/search.json?query-string=%s&type-filter=%s&flags=no-referenced&flags=no-irt",
+		l.ripeBaseURL, ip.String(), routeType)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -339,9 +355,9 @@ func (l *ASNLookup) parseRIPEResponse(data []byte) (*ASNResult, error) {
 		return nil, fmt.Errorf("failed to parse RIPE response: %w", err)
 	}
 
-	// Find the first route object with an origin attribute
+	// Find the first route or route6 object with an origin attribute
 	for _, obj := range resp.Objects.Object {
-		if obj.Type != "route" {
+		if obj.Type != "route" && obj.Type != "route6" {
 			continue
 		}
 
@@ -356,11 +372,11 @@ func (l *ASNLookup) parseRIPEResponse(data []byte) (*ASNResult, error) {
 				if err == nil {
 					asn = uint32(asnNum)
 				}
-			case "route":
-				prefix = attr.Value
+			case "route", "route6":
+				prefix = hop.CleanText(attr.Value)
 			case "descr":
 				if descr == "" {
-					descr = attr.Value
+					descr = hop.CleanText(attr.Value)
 				}
 			}
 		}

@@ -2,7 +2,12 @@ package enrich
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,5 +171,257 @@ func TestCache_Stats_TracksHitsMisses(t *testing.T) {
 	}
 	if stats.Misses != 1 {
 		t.Errorf("expected 1 miss, got %d", stats.Misses)
+	}
+}
+
+func failingResolver() *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return nil, errors.New("dns disabled in unit test")
+		},
+	}
+}
+
+func nxdomainResolver(t *testing.T) *net.Resolver {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket failed: %v", err)
+	}
+	t.Cleanup(func() { pc.Close() })
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			resp := make([]byte, n)
+			copy(resp, buf[:n])
+			// Response + recursion desired + recursion available + RCODE=3 (NXDOMAIN).
+			binary.BigEndian.PutUint16(resp[2:4], 0x8183)
+			binary.BigEndian.PutUint16(resp[6:8], 0)
+			binary.BigEndian.PutUint16(resp[8:10], 0)
+			binary.BigEndian.PutUint16(resp[10:12], 0)
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "udp", pc.LocalAddr().String())
+		},
+	}
+}
+
+func TestEnrichIP_CountryPrefersGeo(t *testing.T) {
+	ip := net.ParseIP("203.0.113.42")
+
+	cases := []struct {
+		name     string
+		geoFirst bool
+	}{
+		{name: "geo arrives first", geoFirst: true},
+		{name: "asn arrives first", geoFirst: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			firstDone := make(chan struct{})
+
+			geoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !tc.geoFirst {
+					<-firstDone
+					time.Sleep(15 * time.Millisecond)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","city":"Paris","country":"France","countryCode":"FR"}`))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				if tc.geoFirst {
+					close(firstDone)
+				}
+			}))
+			defer geoSrv.Close()
+
+			asnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.geoFirst {
+					<-firstDone
+					time.Sleep(15 * time.Millisecond)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","as":"AS12345 Example Net","asname":"Example Net","countryCode":"US"}`))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				if !tc.geoFirst {
+					close(firstDone)
+				}
+			}))
+			defer asnSrv.Close()
+
+			e := &Enricher{
+				asn: &ASNLookup{
+					resolver:     failingResolver(),
+					ipAPIBaseURL: asnSrv.URL,
+					ripeBaseURL:  asnSrv.URL,
+				},
+				geo: &GeoLookup{
+					apiBaseURL: geoSrv.URL,
+				},
+				cache: NewCache(16),
+			}
+
+			got, err := e.EnrichIP(context.Background(), ip)
+			if err != nil {
+				t.Fatalf("EnrichIP failed: %v", err)
+			}
+			if got.Country != "FR" {
+				t.Errorf("Country = %q, want %q (GeoIP must take precedence)", got.Country, "FR")
+			}
+			if got.City != "Paris" {
+				t.Errorf("City = %q, want %q", got.City, "Paris")
+			}
+			if got.ASN != 12345 || got.ASOrg != "Example Net" {
+				t.Errorf("ASN/ASOrg = (%d, %q), want (12345, %q)", got.ASN, got.ASOrg, "Example Net")
+			}
+		})
+	}
+}
+
+func TestEnrichIP_FailureNotCached(t *testing.T) {
+	ip := net.ParseIP("203.0.113.55")
+
+	t.Run("transient lookup failure is not cached", func(t *testing.T) {
+		var geoCalls atomic.Int32
+		geoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if geoCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","city":"Ashburn","country":"United States","countryCode":"US"}`))
+		}))
+		defer geoSrv.Close()
+
+		asnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"success","as":"AS15169 GOOGLE","asname":"GOOGLE","countryCode":"GB"}`))
+		}))
+		defer asnSrv.Close()
+
+		e := &Enricher{
+			asn: &ASNLookup{
+				resolver:     failingResolver(),
+				ipAPIBaseURL: asnSrv.URL,
+				ripeBaseURL:  asnSrv.URL,
+			},
+			geo:   &GeoLookup{apiBaseURL: geoSrv.URL},
+			cache: NewCache(16),
+		}
+
+		first, err := e.EnrichIP(context.Background(), ip)
+		if err != nil {
+			t.Fatalf("first EnrichIP failed: %v", err)
+		}
+		if first.City != "" {
+			t.Errorf("expected empty city on geo failure, got %q", first.City)
+		}
+		if got := e.CacheStats().Size; got != 0 {
+			t.Fatalf("cache size after failure = %d, want 0", got)
+		}
+
+		second, err := e.EnrichIP(context.Background(), ip)
+		if err != nil {
+			t.Fatalf("second EnrichIP failed: %v", err)
+		}
+		if second.City != "Ashburn" || second.Country != "US" {
+			t.Errorf("second EnrichIP = %+v, want Ashburn/US", second)
+		}
+		if got := e.CacheStats().Size; got != 1 {
+			t.Fatalf("cache size after success = %d, want 1", got)
+		}
+	})
+
+	t.Run("cancelled context is not cached", func(t *testing.T) {
+		geoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"success","city":"Tokyo","country":"Japan","countryCode":"JP"}`))
+		}))
+		defer geoSrv.Close()
+
+		e := &Enricher{
+			geo:   &GeoLookup{apiBaseURL: geoSrv.URL},
+			cache: NewCache(16),
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := e.EnrichIP(ctx, ip); err != nil {
+			t.Fatalf("cancelled EnrichIP failed: %v", err)
+		}
+		if got := e.CacheStats().Size; got != 0 {
+			t.Fatalf("cache size after cancel = %d, want 0", got)
+		}
+
+		got, err := e.EnrichIP(context.Background(), ip)
+		if err != nil {
+			t.Fatalf("retry EnrichIP failed: %v", err)
+		}
+		if got.City != "Tokyo" || got.Country != "JP" {
+			t.Errorf("retry EnrichIP = %+v, want Tokyo/JP", got)
+		}
+	})
+
+	t.Run("NXDOMAIN is cached as negative lookup", func(t *testing.T) {
+		nx := nxdomainResolver(t)
+		geoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"success","city":"Paris","country":"France","countryCode":"FR"}`))
+		}))
+		defer geoSrv.Close()
+
+		e := &Enricher{
+			geo:   &GeoLookup{apiBaseURL: geoSrv.URL},
+			rdns:  &RDNSLookup{resolver: nx},
+			cache: NewCache(16),
+		}
+
+		first, err := e.EnrichIP(context.Background(), ip)
+		if err != nil {
+			t.Fatalf("first EnrichIP failed: %v", err)
+		}
+		if first.Hostname != "" || first.City != "Paris" {
+			t.Errorf("first EnrichIP = %+v, want empty hostname and Paris", first)
+		}
+		if got := e.CacheStats().Size; got != 1 {
+			t.Fatalf("cache size after NXDOMAIN = %d, want 1", got)
+		}
+
+		if _, err := e.EnrichIP(context.Background(), ip); err != nil {
+			t.Fatalf("second EnrichIP failed: %v", err)
+		}
+		if got := e.CacheStats().Hits; got != 1 {
+			t.Errorf("cache hits = %d, want 1", got)
+		}
+	})
+}
+
+func TestEnrichIP_OnlyIXNilSafe(t *testing.T) {
+	e := &Enricher{
+		ix:    NewIXLookup(),
+		cache: NewCache(16),
+	}
+
+	got, err := e.EnrichIP(context.Background(), net.ParseIP("80.81.192.1"))
+	if err != nil {
+		t.Fatalf("EnrichIP failed: %v", err)
+	}
+	if got.IX != "DE-CIX" {
+		t.Errorf("IX = %q, want %q", got.IX, "DE-CIX")
 	}
 }

@@ -2,6 +2,7 @@
 package globalping
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,21 @@ import (
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
+
+func cleanSlice(ss []string) []string {
+	for i, s := range ss {
+		ss[i] = hop.CleanText(s)
+	}
+	return ss
+}
+
+func cleanMultilineText(s string) string {
+	parts := strings.Split(s, "\n")
+	for i, part := range parts {
+		parts[i] = hop.CleanText(part)
+	}
+	return strings.Join(parts, "\n")
+}
 
 // structuredKeys are recognized keys for structured location syntax.
 var structuredKeys = map[string]bool{
@@ -447,7 +463,7 @@ func (th *TracerouteHop) ToHop(ttl int) *hop.Hop {
 		}
 		if th.ResolvedHostname != "" {
 			h.SetEnrichment(hop.Enrichment{
-				Hostname: th.ResolvedHostname,
+				Hostname: hop.CleanText(th.ResolvedHostname),
 			})
 		}
 		return h
@@ -478,8 +494,8 @@ func (th *TracerouteHop) ToHop(ttl int) *hop.Hop {
 		if h.Enrichment.ASN == 0 && r.ASN > 0 {
 			h.SetEnrichment(hop.Enrichment{
 				ASN:      r.ASN,
-				ASOrg:    r.Network,
-				Hostname: r.Hostname,
+				ASOrg:    hop.CleanText(r.Network),
+				Hostname: hop.CleanText(r.Hostname),
 			})
 		}
 	}
@@ -520,14 +536,14 @@ func (pr *ProbeResult) ToTraceResult(target string) *hop.TraceResult {
 // formatProbeLocation creates a human-readable location string.
 func formatProbeLocation(p *ProbeInfo) string {
 	parts := []string{}
-	if p.City != "" {
-		parts = append(parts, p.City)
+	if city := hop.CleanText(p.City); city != "" {
+		parts = append(parts, city)
 	}
-	if p.Country != "" {
-		parts = append(parts, p.Country)
+	if country := hop.CleanText(p.Country); country != "" {
+		parts = append(parts, country)
 	}
-	if p.Network != "" {
-		parts = append(parts, p.Network)
+	if network := hop.CleanText(p.Network); network != "" {
+		parts = append(parts, network)
 	}
 	return strings.Join(parts, ", ")
 }
@@ -645,7 +661,7 @@ func (mh *MTRHop) ToHop(ttl int) *hop.Hop {
 		if asn > 0 || mh.ResolvedHostname != "" {
 			h.SetEnrichment(hop.Enrichment{
 				ASN:      asn,
-				Hostname: mh.ResolvedHostname,
+				Hostname: hop.CleanText(mh.ResolvedHostname),
 			})
 		}
 		return h
@@ -664,8 +680,8 @@ func (mh *MTRHop) ToHop(ttl int) *hop.Hop {
 		if h.Enrichment.ASN == 0 && r.ASN > 0 {
 			h.SetEnrichment(hop.Enrichment{
 				ASN:      r.ASN,
-				ASOrg:    r.Network,
-				Hostname: r.Hostname,
+				ASOrg:    hop.CleanText(r.Network),
+				Hostname: hop.CleanText(r.Hostname),
 			})
 		}
 	}
@@ -815,4 +831,195 @@ type DNSMeasurementResult struct {
 	CreatedAt time.Time        `json:"createdAt"`
 	UpdatedAt time.Time        `json:"updatedAt"`
 	Results   []DNSProbeResult `json:"results"`
+}
+
+func (p *Probe) UnmarshalJSON(data []byte) error {
+	type alias Probe
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Version = hop.CleanText(a.Version)
+	a.Tags = cleanSlice(a.Tags)
+	a.Resolvers = cleanSlice(a.Resolvers)
+	*p = Probe(a)
+	return nil
+}
+
+func (l *ProbeLocation) UnmarshalJSON(data []byte) error {
+	type alias ProbeLocation
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Continent = hop.CleanText(a.Continent)
+	a.Region = hop.CleanText(a.Region)
+	a.Country = hop.CleanText(a.Country)
+	a.State = hop.CleanText(a.State)
+	a.City = hop.CleanText(a.City)
+	a.Network = hop.CleanText(a.Network)
+	*l = ProbeLocation(a)
+	return nil
+}
+
+func (p *ProbeInfo) UnmarshalJSON(data []byte) error {
+	type alias ProbeInfo
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Continent = hop.CleanText(a.Continent)
+	a.Region = hop.CleanText(a.Region)
+	a.Country = hop.CleanText(a.Country)
+	a.State = hop.CleanText(a.State)
+	a.City = hop.CleanText(a.City)
+	a.Network = hop.CleanText(a.Network)
+	a.Tags = cleanSlice(a.Tags)
+	*p = ProbeInfo(a)
+	return nil
+}
+
+func (r *TracerouteResult) UnmarshalJSON(data []byte) error {
+	type alias TracerouteResult
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Status = hop.CleanText(a.Status)
+	a.ResolvedAddress = hop.CleanText(a.ResolvedAddress)
+	a.ResolvedHostname = hop.CleanText(a.ResolvedHostname)
+	*r = TracerouteResult(a)
+	return nil
+}
+
+func (h *TracerouteHop) UnmarshalJSON(data []byte) error {
+	type alias TracerouteHop
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.ResolvedAddress = hop.CleanText(a.ResolvedAddress)
+	a.ResolvedHostname = hop.CleanText(a.ResolvedHostname)
+	*h = TracerouteHop(a)
+	return nil
+}
+
+func (r *HopResolver) UnmarshalJSON(data []byte) error {
+	type alias HopResolver
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Address = hop.CleanText(a.Address)
+	a.Hostname = hop.CleanText(a.Hostname)
+	a.Network = hop.CleanText(a.Network)
+	*r = HopResolver(a)
+	return nil
+}
+
+func (r *MTRResult) UnmarshalJSON(data []byte) error {
+	type alias MTRResult
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Status = hop.CleanText(a.Status)
+	a.ResolvedAddress = hop.CleanText(a.ResolvedAddress)
+	a.ResolvedHostname = hop.CleanText(a.ResolvedHostname)
+	*r = MTRResult(a)
+	return nil
+}
+
+func (h *MTRHop) UnmarshalJSON(data []byte) error {
+	type alias MTRHop
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.ResolvedAddress = hop.CleanText(a.ResolvedAddress)
+	a.ResolvedHostname = hop.CleanText(a.ResolvedHostname)
+	*h = MTRHop(a)
+	return nil
+}
+
+func (r *MTRHopResolver) UnmarshalJSON(data []byte) error {
+	type alias MTRHopResolver
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Address = hop.CleanText(a.Address)
+	a.Hostname = hop.CleanText(a.Hostname)
+	a.Network = hop.CleanText(a.Network)
+	*r = MTRHopResolver(a)
+	return nil
+}
+
+func (r *PingResult) UnmarshalJSON(data []byte) error {
+	type alias PingResult
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Status = hop.CleanText(a.Status)
+	a.RawOutput = hop.CleanText(a.RawOutput)
+	a.ResolvedAddress = hop.CleanText(a.ResolvedAddress)
+	a.ResolvedHostname = hop.CleanText(a.ResolvedHostname)
+	*r = PingResult(a)
+	return nil
+}
+
+func (a *DNSAnswer) UnmarshalJSON(data []byte) error {
+	type alias DNSAnswer
+	var v alias
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	v.Name = hop.CleanText(v.Name)
+	v.Type = hop.CleanText(v.Type)
+	v.Class = hop.CleanText(v.Class)
+	v.Value = hop.CleanText(v.Value)
+	*a = DNSAnswer(v)
+	return nil
+}
+
+func (h *DNSTraceHop) UnmarshalJSON(data []byte) error {
+	type alias DNSTraceHop
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Resolver = hop.CleanText(a.Resolver)
+	*h = DNSTraceHop(a)
+	return nil
+}
+
+func (r *DNSResult) UnmarshalJSON(data []byte) error {
+	type alias DNSResult
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Status = hop.CleanText(a.Status)
+	a.StatusCodeName = hop.CleanText(a.StatusCodeName)
+	a.Resolver = hop.CleanText(a.Resolver)
+	if a.Status != "" && a.Status != string(StatusFinished) {
+		a.RawOutput = hop.CleanText(a.RawOutput)
+	} else {
+		a.RawOutput = cleanMultilineText(a.RawOutput)
+	}
+	*r = DNSResult(a)
+	return nil
+}
+
+func (r *DNSTraceResult) UnmarshalJSON(data []byte) error {
+	type alias DNSTraceResult
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	a.Status = hop.CleanText(a.Status)
+	a.RawOutput = cleanMultilineText(a.RawOutput)
+	*r = DNSTraceResult(a)
+	return nil
 }

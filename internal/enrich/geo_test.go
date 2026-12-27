@@ -112,6 +112,65 @@ func TestIsPrivateIP(t *testing.T) {
 	}
 }
 
+func TestIsPrivateIP_CGNAT(t *testing.T) {
+	tests := []struct {
+		ip       string
+		expected bool
+	}{
+		{"100.63.255.255", false},
+		{"100.64.0.1", true},
+		{"100.127.255.254", true},
+		{"100.128.0.1", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.ip, func(t *testing.T) {
+			if got := IsPrivateIP(net.ParseIP(tt.ip)); got != tt.expected {
+				t.Errorf("IsPrivateIP(%s) = %v, want %v", tt.ip, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestGeoLookup_SanitizesText(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":      "success",
+			"city":        "Paris\x1b[31mX",
+			"country":     "France\x7f",
+			"countryCode": "FR\x07",
+			"regionName":  "Île-de-France\u009b",
+			"lat":         48.8566,
+			"lon":         2.3522,
+			"timezone":    "Europe/Paris\n",
+		})
+	}))
+	defer srv.Close()
+
+	lookup := NewGeoLookupWithDB("")
+	lookup.apiBaseURL = srv.URL
+
+	result, err := lookup.Lookup(context.Background(), net.ParseIP("203.0.113.10"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.City != "Paris[31mX" {
+		t.Errorf("City = %q, want %q", result.City, "Paris[31mX")
+	}
+	if result.Country != "FR" {
+		t.Errorf("Country = %q, want %q", result.Country, "FR")
+	}
+	if result.CountryName != "France" {
+		t.Errorf("CountryName = %q, want %q", result.CountryName, "France")
+	}
+	if result.Region != "Île-de-France" {
+		t.Errorf("Region = %q, want %q", result.Region, "Île-de-France")
+	}
+	if result.Timezone != "Europe/Paris" {
+		t.Errorf("Timezone = %q, want %q", result.Timezone, "Europe/Paris")
+	}
+}
+
 func TestIsPrivateIP_IPv6(t *testing.T) {
 	tests := []struct {
 		name     string
