@@ -246,9 +246,9 @@ func (m *MTRModel) handleProbeResult(msg ProbeResultMsg) {
 			ipStr := msg.IP.String()
 			if msg.Enrichment != (hop.Enrichment{}) {
 				m.enrichments[ipStr] = msg.Enrichment
-				stats.SetIPEnrichment(msg.IP, msg.Enrichment)
+				setHopIPEnrichment(stats, msg.IP, ipStr, msg.Enrichment)
 			} else if cached, ok := m.enrichments[ipStr]; ok {
-				stats.SetIPEnrichment(msg.IP, cached)
+				setHopIPEnrichment(stats, msg.IP, ipStr, cached)
 			}
 		}
 
@@ -264,6 +264,18 @@ func (m *MTRModel) handleProbeResult(msg ProbeResultMsg) {
 	}
 }
 
+// setHopIPEnrichment records per-IP enrichment and only updates legacy Enrichment
+// for the hop's current primary IP so secondary IPs cannot clobber the primary row.
+func setHopIPEnrichment(s *HopStats, ip net.IP, ipStr string, e hop.Enrichment) {
+	if s == nil || ip == nil {
+		return
+	}
+	s.IPEnrichments[ipStr] = e
+	if primary := s.PrimaryIP(); primary != nil && primary.Equal(ip) {
+		s.Enrichment = e
+	}
+}
+
 // handleEnrichment caches enrichment for an IP and applies it to matching hop stats.
 func (m *MTRModel) handleEnrichment(msg EnrichmentMsg) {
 	if msg.IP == "" || msg.Enrichment == (hop.Enrichment{}) {
@@ -276,7 +288,7 @@ func (m *MTRModel) handleEnrichment(msg EnrichmentMsg) {
 	ip := net.ParseIP(msg.IP)
 	for _, s := range m.stats {
 		if _, seen := s.IPCounts[msg.IP]; seen {
-			s.SetIPEnrichment(ip, msg.Enrichment)
+			setHopIPEnrichment(s, ip, msg.IP, msg.Enrichment)
 		}
 	}
 }

@@ -817,4 +817,145 @@ func TestMTR_SlowEnrichment_DoesNotDelayProbes(t *testing.T) {
 	if got := peak.Load(); got > 8 {
 		t.Errorf("peak concurrent lookups = %d, want <= 8", got)
 	}
+
+	t.Run("bounded_8_workers", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var bCalls, bActive, bPeak atomic.Int64
+		bLookup := func(ctx context.Context, ip net.IP) hop.Enrichment {
+			bCalls.Add(1)
+			cur := bActive.Add(1)
+			for {
+				prev := bPeak.Load()
+				if cur <= prev || bPeak.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer bActive.Add(-1)
+
+			select {
+			case <-time.After(50 * time.Millisecond):
+			case <-ctx.Done():
+				return hop.Enrichment{}
+			}
+			return hop.Enrichment{Hostname: "host-" + ip.String()}
+		}
+
+		const totalIPs = 12
+		bEvents := make(chan tea.Msg, totalIPs)
+		bPool := NewEnrichmentPool(ctx, bEvents, 8, bLookup)
+		for i := 1; i <= totalIPs; i++ {
+			bPool.Enqueue(net.IPv4(192, 0, 2, byte(i)))
+		}
+		bPool.Wait()
+		close(bEvents)
+
+		got := 0
+		for msg := range bEvents {
+			if _, ok := msg.(EnrichmentMsg); ok {
+				got++
+			}
+		}
+		if got != totalIPs || bCalls.Load() != totalIPs {
+			t.Errorf("got %d messages and %d calls, want %d each", got, bCalls.Load(), totalIPs)
+		}
+		if p := bPeak.Load(); p <= 1 || p > 8 {
+			t.Errorf("peak concurrent lookups = %d, want in [2, 8] for %d unique IPs", p, totalIPs)
+		}
+	})
+
+	t.Run("cancel_skips_queued_lookups", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{}, 12)
+		var cCalls atomic.Int64
+
+		cLookup := func(ctx context.Context, ip net.IP) hop.Enrichment {
+			cCalls.Add(1)
+			started <- struct{}{}
+			<-ctx.Done()
+			return hop.Enrichment{Hostname: "should-not-emit"}
+		}
+
+		const totalIPs = 12
+		cEvents := make(chan tea.Msg, totalIPs)
+		cPool := NewEnrichmentPool(ctx, cEvents, 8, cLookup)
+		for i := 1; i <= totalIPs; i++ {
+			cPool.Enqueue(net.IPv4(198, 51, 100, byte(i)))
+		}
+		for i := 0; i < 8; i++ {
+			<-started
+		}
+		cancel()
+
+		done := make(chan struct{})
+		go func() {
+			cPool.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Wait() did not return promptly after context cancellation")
+		}
+		close(cEvents)
+
+		if got := cCalls.Load(); got != 8 {
+			t.Errorf("got %d lookup calls, want 8 (4 queued lookups skipped on cancel)", got)
+		}
+		if got := len(cEvents); got != 0 {
+			t.Errorf("got %d emitted EnrichmentMsg after cancel, want 0", got)
+		}
+	})
+}
+
+func TestMTR_ECMP_AsyncNonPrimaryEnrichment_DoesNotClobberPrimary(t *testing.T) {
+	ipA := net.ParseIP("192.0.2.1")
+	ipB := net.ParseIP("192.0.2.2")
+	enrichB := hop.Enrichment{ASN: 64502, Hostname: "router-b.example"}
+
+	t.Run("secondary_enriched_while_primary_unmatched", func(t *testing.T) {
+		var m tea.Model = NewMTRModel("target.example", "192.0.2.10")
+		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
+		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
+		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipB, RTT: 6 * time.Millisecond})
+		m, _ = m.Update(EnrichmentMsg{IP: ipB.String(), Enrichment: enrichB})
+
+		mtr := m.(*MTRModel)
+		s := mtr.stats[2]
+		if !s.PrimaryIP().Equal(ipA) {
+			t.Fatalf("primary IP = %v, want %v", s.PrimaryIP(), ipA)
+		}
+		if pe := s.PrimaryEnrichment(); pe != (hop.Enrichment{}) {
+			t.Errorf("PrimaryEnrichment() = %+v, want empty (must not inherit secondary IP B)", pe)
+		}
+		view := mtr.View()
+		if containsString(view, "router-b.example") || containsString(view, "AS64502") {
+			t.Errorf("collapsed row for primary IP A must not show secondary IP B's enrichment:\n%s", view)
+		}
+		if got := s.IPEnrichments[ipB.String()]; got != enrichB {
+			t.Errorf("secondary IP B enrichment = %+v, want %+v", got, enrichB)
+		}
+	})
+
+	t.Run("earlier_primary_enriched_before_new_primary_takes_over", func(t *testing.T) {
+		var m tea.Model = NewMTRModel("target.example", "192.0.2.10")
+		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipB, RTT: 6 * time.Millisecond})
+		m, _ = m.Update(EnrichmentMsg{IP: ipB.String(), Enrichment: enrichB})
+		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
+		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
+
+		mtr := m.(*MTRModel)
+		s := mtr.stats[2]
+		if !s.PrimaryIP().Equal(ipA) {
+			t.Fatalf("primary IP = %v, want %v", s.PrimaryIP(), ipA)
+		}
+		if pe := s.PrimaryEnrichment(); pe != (hop.Enrichment{}) {
+			t.Errorf("PrimaryEnrichment() = %+v, want empty (must not fall back to IP B)", pe)
+		}
+		view := mtr.View()
+		if containsString(view, "router-b.example") || containsString(view, "AS64502") {
+			t.Errorf("collapsed row for new primary IP A must not show IP B's enrichment:\n%s", view)
+		}
+	})
 }

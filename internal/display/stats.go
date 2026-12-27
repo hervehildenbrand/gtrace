@@ -216,6 +216,9 @@ func (s *HopStats) PrimaryEnrichment() hop.Enrichment {
 		if e, ok := s.IPEnrichments[primary.String()]; ok {
 			return e
 		}
+		if len(s.IPEnrichments) > 0 {
+			return hop.Enrichment{}
+		}
 	}
 	return s.Enrichment
 }
