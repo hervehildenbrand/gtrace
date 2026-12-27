@@ -618,6 +618,16 @@ func TestBuildOptions(t *testing.T) {
 			t.Fatal("expected error for IPv6 with IPv4 resolver")
 		}
 	})
+
+	t.Run("dns preserves port when protocol omitted", func(t *testing.T) {
+		opts, err := BuildOptions(MeasurementTypeDNS, "example.com", "", 5353, 0, 0)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if opts.Port != 5353 {
+			t.Errorf("Port = %d, want 5353", opts.Port)
+		}
+	})
 }
 
 func TestMTRHop_ToHop_KeepsLoss(t *testing.T) {
@@ -636,6 +646,36 @@ func TestMTRHop_ToHop_KeepsLoss(t *testing.T) {
 		}
 	})
 
+	t.Run("with timings and zero rcv/drop", func(t *testing.T) {
+		mh := &MTRHop{
+			ResolvedAddress: "203.0.113.1",
+			Stats:           MTRStats{Total: 10, Rcv: 0, Drop: 0},
+			Timings:         []HopTiming{{RTT: 4.0}, {RTT: 6.0}},
+		}
+		h := mh.ToHop(1)
+		if got := h.LossPercent(); got != 80.0 {
+			t.Errorf("LossPercent() = %.1f, want 80.0", got)
+		}
+		if len(h.Probes) != 10 {
+			t.Errorf("len(Probes) = %d, want 10", len(h.Probes))
+		}
+	})
+
+	t.Run("partial timings on zero-loss hop", func(t *testing.T) {
+		mh := &MTRHop{
+			ResolvedAddress: "203.0.113.1",
+			Stats:           MTRStats{Total: 10, Rcv: 10, Drop: 0, Loss: 0},
+			Timings:         []HopTiming{{RTT: 4.0}, {RTT: 6.0}},
+		}
+		h := mh.ToHop(1)
+		if got := h.LossPercent(); got != 0.0 {
+			t.Errorf("LossPercent() = %.1f, want 0.0", got)
+		}
+		if len(h.Probes) != 2 {
+			t.Errorf("len(Probes) = %d, want 2", len(h.Probes))
+		}
+	})
+
 	t.Run("without timings", func(t *testing.T) {
 		mh := &MTRHop{
 			ResolvedAddress: "203.0.113.1",
@@ -647,6 +687,26 @@ func TestMTRHop_ToHop_KeepsLoss(t *testing.T) {
 		}
 		if len(h.Probes) != 10 {
 			t.Errorf("len(Probes) = %d, want 10", len(h.Probes))
+		}
+	})
+
+	t.Run("without timings and zero avg preserves rcv and drop", func(t *testing.T) {
+		mh := &MTRHop{
+			ResolvedAddress: "203.0.113.1",
+			Stats:           MTRStats{Total: 10, Rcv: 2, Drop: 0, Avg: 0},
+		}
+		h := mh.ToHop(1)
+		if got := h.LossPercent(); got != 80.0 {
+			t.Errorf("LossPercent() = %.1f, want 80.0", got)
+		}
+		if len(h.Probes) != 10 {
+			t.Errorf("len(Probes) = %d, want 10", len(h.Probes))
+		}
+		if h.Probes[0].Timeout || h.Probes[1].Timeout {
+			t.Error("expected first 2 probes to be received (non-timeout)")
+		}
+		if h.Probes[0].RTT != 0 || h.Probes[1].RTT != 0 {
+			t.Errorf("expected zero RTT on received probes, got %v, %v", h.Probes[0].RTT, h.Probes[1].RTT)
 		}
 	})
 

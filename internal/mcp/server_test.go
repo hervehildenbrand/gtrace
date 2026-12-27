@@ -2,8 +2,11 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -976,5 +979,57 @@ func TestFailedProbe_ShownAsFailed_MCP(t *testing.T) {
 	}
 	if strings.Contains(dnsOut, "NOERROR") {
 		t.Errorf("failed dns must not display NOERROR: %q", dnsOut)
+	}
+}
+
+func TestHandleDNS_PortWithoutProtocolDefaultsToUDP(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"protocol omitted", map[string]any{"target": "example.com", "from": "Paris", "port": float64(5353)}},
+		{"protocol empty", map[string]any{"target": "example.com", "from": "Paris", "protocol": "", "port": float64(5353)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured globalping.MeasurementRequest
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost {
+					_ = json.NewDecoder(r.Body).Decode(&captured)
+					_ = json.NewEncoder(w).Encode(globalping.MeasurementResponse{ID: "d1", ProbesCount: 1})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(globalping.DNSMeasurementResult{
+					ID:     "d1",
+					Type:   globalping.MeasurementTypeDNS,
+					Status: globalping.StatusFinished,
+				})
+			}))
+			defer srv.Close()
+
+			h := &handlers{
+				newGlobalPingClient: func(apiKey string) *globalping.Client {
+					c := globalping.NewClient(apiKey)
+					c.SetBaseURL(srv.URL)
+					return c
+				},
+			}
+			req := mcplib.CallToolRequest{}
+			req.Params.Arguments = tc.args
+
+			res, err := h.handleDNS(context.Background(), req)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.IsError {
+				t.Fatalf("unexpected tool error: %s", resultText(t, res))
+			}
+			if captured.Options.Protocol != "UDP" {
+				t.Errorf("Protocol = %q, want UDP", captured.Options.Protocol)
+			}
+			if captured.Options.Port != 5353 {
+				t.Errorf("Port = %d, want 5353", captured.Options.Port)
+			}
+		})
 	}
 }

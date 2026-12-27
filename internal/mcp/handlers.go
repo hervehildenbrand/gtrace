@@ -25,9 +25,10 @@ type handlers struct {
 	enricher        *enrich.Enricher
 	enricherOnce    sync.Once
 	mtrBudget       time.Duration
-	checkPrivileges func() error
-	newLocalTracer  func(*trace.Config) (trace.Tracer, error)
-	geoLookup       func(context.Context, net.IP) (*enrich.GeoResult, error)
+	checkPrivileges     func() error
+	newLocalTracer      func(*trace.Config) (trace.Tracer, error)
+	geoLookup           func(context.Context, net.IP) (*enrich.GeoResult, error)
+	newGlobalPingClient func(string) *globalping.Client
 }
 
 func (h *handlers) getEnricher() *enrich.Enricher {
@@ -65,6 +66,13 @@ func (h *handlers) lookupGeo(ctx context.Context, ip net.IP) (*enrich.GeoResult,
 		return h.geoLookup(ctx, ip)
 	}
 	return enrich.NewGeoLookup().Lookup(ctx, ip)
+}
+
+func (h *handlers) globalPingClient() *globalping.Client {
+	if h.newGlobalPingClient != nil {
+		return h.newGlobalPingClient(h.apiKey)
+	}
+	return globalping.NewClient(h.apiKey)
 }
 
 func validateIPVersion(req mcp.CallToolRequest) error {
@@ -583,10 +591,14 @@ func (h *handlers) handleDNS(ctx context.Context, req mcp.CallToolRequest) (*mcp
 	} else if req.GetBool("ipv6", false) {
 		ipVersion = 6
 	}
+	protocol := req.GetString("protocol", "")
+	if strings.TrimSpace(protocol) == "" {
+		protocol = "udp"
+	}
 	opts, err := globalping.BuildOptions(
 		globalping.MeasurementTypeDNS,
 		target,
-		req.GetString("protocol", ""),
+		protocol,
 		req.GetInt("port", 0),
 		0,
 		ipVersion,
@@ -613,7 +625,7 @@ func (h *handlers) handleDNS(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(fmt.Sprintf("invalid request: %v", err)), nil
 	}
 
-	client := globalping.NewClient(h.apiKey)
+	client := h.globalPingClient()
 	result, err := client.RunDNSMeasurement(ctx, measReq)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("DNS measurement failed: %v", err)), nil

@@ -269,7 +269,7 @@ func BuildOptions(t MeasurementType, target, protocol string, port, packets, ipV
 	if port < 0 || port > 65535 {
 		return MeasurementOptions{}, fmt.Errorf("invalid port %d: must be between 1 and 65535", port)
 	}
-	if port > 0 && (proto == "TCP" || proto == "UDP") {
+	if port > 0 && (proto == "TCP" || proto == "UDP" || (proto == "" && t == MeasurementTypeDNS)) {
 		opts.Port = port
 	}
 
@@ -568,8 +568,11 @@ type MTRHop struct {
 
 func addMTRStatsProbes(h *hop.Hop, ip net.IP, timings []HopTiming, stats MTRStats) {
 	drops := stats.Drop
-	if drops <= 0 && stats.Total > stats.Rcv && stats.Total > 0 {
-		drops = stats.Total - stats.Rcv
+	if drops <= 0 {
+		received := max(len(timings), stats.Rcv)
+		if stats.Total > received {
+			drops = stats.Total - received
+		}
 	}
 
 	if len(timings) > 0 {
@@ -577,16 +580,13 @@ func addMTRStatsProbes(h *hop.Hop, ip net.IP, timings []HopTiming, stats MTRStat
 			rtt := time.Duration(t.RTT * float64(time.Millisecond))
 			h.AddProbe(ip, rtt)
 		}
-		if drops == 0 && stats.Total > len(timings) {
-			drops = stats.Total - len(timings)
-		}
 		for range drops {
 			h.AddTimeout()
 		}
 		return
 	}
 
-	if stats.Rcv > 0 && stats.Avg > 0 {
+	if stats.Rcv > 0 {
 		rtt := time.Duration(stats.Avg * float64(time.Millisecond))
 		for range stats.Rcv {
 			h.AddProbe(ip, rtt)
