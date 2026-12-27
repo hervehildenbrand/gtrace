@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/internal/export"
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
+	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
 )
 
@@ -1842,4 +1844,79 @@ func TestMonitorInterval(t *testing.T) {
 			t.Errorf("error = %q, want substring %q", err.Error(), "interval")
 		}
 	})
+}
+
+func TestDeprecatedFlags(t *testing.T) {
+	tests := []struct {
+		name string
+		flag string
+		args []string
+	}{
+		{"view", "view", []string{"example.com", "--view", "side", "--dry-run"}},
+		{"verbose", "verbose", []string{"example.com", "--verbose", "--dry-run"}},
+		{"download-db", "download-db", []string{"--download-db"}},
+		{"db-status", "db-status", []string{"--db-status"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := NewRootCmd("dev")
+			outBuf := new(bytes.Buffer)
+			errBuf := new(bytes.Buffer)
+			cmd.SetOut(outBuf)
+			cmd.SetErr(errBuf)
+			cmd.SetArgs(tc.args)
+
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("deprecated flag %q should remain runnable, got error: %v", tc.flag, err)
+			}
+
+			f := cmd.Flags().Lookup(tc.flag)
+			if f == nil {
+				t.Fatalf("flag %q missing", tc.flag)
+			}
+			if f.Deprecated == "" {
+				t.Errorf("expected flag %q to be marked deprecated", tc.flag)
+			}
+
+			combined := outBuf.String() + errBuf.String()
+			if !strings.Contains(combined, "has been deprecated") {
+				t.Errorf("expected deprecation warning for --%s in output, got stdout=%q stderr=%q",
+					tc.flag, outBuf.String(), errBuf.String())
+			}
+		})
+	}
+}
+
+func TestRootCommand_OfflineEnricherUsesLocalIX(t *testing.T) {
+	e := newEnricher(true)
+	if e == nil {
+		t.Fatal("newEnricher(true) returned nil, want offline enricher with local IX lookup")
+	}
+	got, err := e.EnrichIP(context.Background(), net.ParseIP("80.81.192.1"))
+	if err != nil {
+		t.Fatalf("EnrichIP failed: %v", err)
+	}
+	if got.IX != "DE-CIX" {
+		t.Errorf("IX = %q, want %q", got.IX, "DE-CIX")
+	}
+}
+
+func TestRootCommand_NoColorDisablesColors(t *testing.T) {
+	orig := lipgloss.ColorProfile()
+	t.Cleanup(func() { lipgloss.SetColorProfile(orig) })
+	lipgloss.SetColorProfile(termenv.TrueColor)
+
+	cmd := NewRootCmd("dev")
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"example.com", "--no-color", "--dry-run"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := lipgloss.ColorProfile(); got != termenv.Ascii {
+		t.Errorf("lipgloss.ColorProfile() = %v, want termenv.Ascii", got)
+	}
 }

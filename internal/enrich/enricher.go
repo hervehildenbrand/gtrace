@@ -42,6 +42,15 @@ func NewEnricher() *Enricher {
 	}
 }
 
+// NewOfflineEnricher creates an enricher that performs only local IX prefix lookups
+// and makes no network requests.
+func NewOfflineEnricher() *Enricher {
+	return &Enricher{
+		ix:    NewIXLookup(),
+		cache: NewCache(10000),
+	}
+}
+
 // EnrichIP performs all enrichment lookups for a single IP.
 func (e *Enricher) EnrichIP(ctx context.Context, ip net.IP) (*hop.Enrichment, error) {
 	if ip == nil {

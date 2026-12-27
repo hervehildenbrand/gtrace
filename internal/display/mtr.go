@@ -14,7 +14,13 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
+	"github.com/muesli/termenv"
 )
+
+// DisableColors disables ANSI color output across lipgloss-styled renderers.
+func DisableColors() {
+	lipgloss.SetColorProfile(termenv.Ascii)
+}
 
 // ProbeResultMsg is sent when a probe result is received.
 type ProbeResultMsg struct {

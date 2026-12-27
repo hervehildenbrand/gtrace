@@ -96,10 +96,10 @@ func getIPVersion(cfg *Config) int {
 }
 
 // newEnricher creates an enricher based on configuration.
-// Returns nil if offline mode is enabled (no enrichment).
+// Returns an offline enricher (local IX lookup only, no network calls) when offline is true.
 func newEnricher(offline bool) enrich.EnricherInterface {
 	if offline {
-		return nil
+		return enrich.NewOfflineEnricher()
 	}
 	return enrich.NewEnricher()
 }
@@ -275,6 +275,10 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 				}
 			}
 
+			if cfg.NoColor {
+				display.DisableColors()
+			}
+
 			// Start non-blocking update check
 			if os.Getenv("GTRACE_NO_UPDATE_CHECK") != "1" {
 				cfg.updateResult = startUpdateCheck(version)
@@ -324,6 +328,7 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 	cmd.Flags().BoolVar(&cfg.Compare, "compare", false, "Compare local + remote traces")
 	cmd.Flags().BoolVar(&cfg.NoLocal, "no-local", false, "Skip local trace, compare remote locations only")
 	cmd.Flags().StringVar(&cfg.View, "view", "side", "Display mode: side|tabs|unified")
+	_ = cmd.Flags().MarkDeprecated("view", "has no effect; compare mode uses a unified table (<=3 sources) or stacked boxes (>3 sources)")
 
 	// Protocol flags
 	cmd.Flags().StringVar(&cfg.Protocol, "protocol", "icmp", "Protocol: icmp|udp|tcp")
@@ -333,7 +338,7 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 	cmd.Flags().StringVar(&cfg.Timeout, "timeout", "500ms", "Per-hop timeout (MTR default: 500ms)")
 
 	// MTR mode flags
-	cmd.Flags().StringVar(&cfg.Interval, "interval", "1s", "Interval between trace cycles (MTR mode)")
+	cmd.Flags().StringVar(&cfg.Interval, "interval", "1s", "Interval between cycles (MTR default 1s, monitor default 10s)")
 	cmd.Flags().IntVar(&cfg.Cycles, "cycles", 0, "Number of cycles (0 = infinite, MTR mode)")
 
 	// Monitoring flags
@@ -352,13 +357,16 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 
 	// Other flags
 	cmd.Flags().StringVar(&cfg.APIKey, "api-key", "", "GlobalPing API key")
-	cmd.Flags().BoolVar(&cfg.Offline, "offline", false, "Use only local enrichment DBs")
+	cmd.Flags().BoolVar(&cfg.Offline, "offline", false, "Disable network enrichment lookups (keeps local IX lookup)")
 	cmd.Flags().BoolVarP(&cfg.Verbose, "verbose", "v", false, "Verbose output")
+	_ = cmd.Flags().MarkDeprecated("verbose", "has no effect")
 	cmd.Flags().BoolVar(&cfg.DryRun, "dry-run", false, "Validate args without running trace")
 
 	// Database management flags
 	cmd.Flags().BoolVar(&cfg.DownloadDB, "download-db", false, "Show instructions to download GeoIP databases")
+	_ = cmd.Flags().MarkDeprecated("download-db", "local MaxMind GeoIP lookup is not implemented; online enrichment is used by default")
 	cmd.Flags().BoolVar(&cfg.DBStatus, "db-status", false, "Show GeoIP database status")
+	_ = cmd.Flags().MarkDeprecated("db-status", "local MaxMind GeoIP lookup is not implemented; --offline keeps local IX lookup only")
 
 	// IP version flags
 	cmd.Flags().BoolVarP(&cfg.IPv4Only, "ipv4", "4", false, "Use IPv4 only")

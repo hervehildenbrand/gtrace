@@ -425,3 +425,53 @@ func TestEnrichIP_OnlyIXNilSafe(t *testing.T) {
 		t.Errorf("IX = %q, want %q", got.IX, "DE-CIX")
 	}
 }
+
+type countingRoundTripper struct {
+	calls atomic.Int32
+}
+
+func (c *countingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	c.calls.Add(1)
+	return nil, errors.New("network disabled in offline test")
+}
+
+func TestOfflineEnricher_NoNetwork(t *testing.T) {
+	rt := &countingRoundTripper{}
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = rt
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	e := NewOfflineEnricher()
+	if e == nil {
+		t.Fatal("expected non-nil offline enricher")
+	}
+	if e.asn != nil || e.geo != nil || e.rdns != nil {
+		t.Errorf("offline enricher must not enable network lookups: asn=%v geo=%v rdns=%v", e.asn, e.geo, e.rdns)
+	}
+	if e.ix == nil {
+		t.Fatal("offline enricher must enable local IX lookup")
+	}
+
+	ixGot, err := e.EnrichIP(context.Background(), net.ParseIP("80.81.192.1"))
+	if err != nil {
+		t.Fatalf("EnrichIP(IX) failed: %v", err)
+	}
+	if ixGot.IX != "DE-CIX" {
+		t.Errorf("IX = %q, want %q", ixGot.IX, "DE-CIX")
+	}
+	if ixGot.ASN != 0 || ixGot.ASOrg != "" || ixGot.City != "" || ixGot.Country != "" || ixGot.Hostname != "" {
+		t.Errorf("unexpected non-IX fields on offline enrichment: %+v", ixGot)
+	}
+
+	pubGot, err := e.EnrichIP(context.Background(), net.ParseIP("203.0.113.1"))
+	if err != nil {
+		t.Fatalf("EnrichIP(public) failed: %v", err)
+	}
+	if *pubGot != (hop.Enrichment{}) {
+		t.Errorf("non-IX public IP enrichment = %+v, want empty", pubGot)
+	}
+
+	if got := rt.calls.Load(); got != 0 {
+		t.Errorf("offline enricher made %d HTTP request(s), want 0", got)
+	}
+}
