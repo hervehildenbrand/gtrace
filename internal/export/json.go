@@ -84,16 +84,35 @@ func NewJSONExporter() *JSONExporter {
 	}
 }
 
+// ExportedMultiTrace wraps multiple traces for multi-source JSON export.
+type ExportedMultiTrace struct {
+	Traces []*ExportedTrace `json:"traces"`
+}
+
 // Export writes the trace result as JSON to the writer.
 func (e *JSONExporter) Export(w io.Writer, tr *hop.TraceResult) error {
-	exported := e.convert(tr)
+	return e.encode(w, e.convert(tr))
+}
 
+func (e *JSONExporter) exportAll(w io.Writer, traces []*hop.TraceResult) error {
+	if len(traces) == 1 {
+		return e.Export(w, traces[0])
+	}
+	multi := ExportedMultiTrace{
+		Traces: make([]*ExportedTrace, 0, len(traces)),
+	}
+	for _, tr := range traces {
+		multi.Traces = append(multi.Traces, e.convert(tr))
+	}
+	return e.encode(w, multi)
+}
+
+func (e *JSONExporter) encode(w io.Writer, v any) error {
 	encoder := json.NewEncoder(w)
 	if e.Pretty {
 		encoder.SetIndent("", "  ")
 	}
-
-	return encoder.Encode(exported)
+	return encoder.Encode(v)
 }
 
 // ConvertTrace transforms a TraceResult to its exported JSON representation

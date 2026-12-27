@@ -249,6 +249,13 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 				return fmt.Errorf("--probe-size must be >= 1")
 			}
 
+			// Validate explicit export format before privilege checks or tracing
+			if cfg.Format != "" {
+				if err := export.ValidateFormat(export.Format(cfg.Format)); err != nil {
+					return err
+				}
+			}
+
 			// Validate trace config bounds and combinations (including --dry-run)
 			if err := validateTraceConfig(&cfg); err != nil {
 				return err
@@ -439,14 +446,18 @@ func runTrace(cmd *cobra.Command, cfg *Config) error {
 		return runGraphMode(ctx, cmd, cfg)
 	}
 
-	var result *hop.TraceResult
+	var results []*hop.TraceResult
 	var err error
 
 	// Use GlobalPing if --from is specified
 	if cfg.From != "" {
-		result, err = runGlobalPingTrace(ctx, cmd, cfg)
+		results, err = runGlobalPingTrace(ctx, cmd, cfg)
 	} else {
+		var result *hop.TraceResult
 		result, err = runLocalTrace(ctx, cmd, cfg)
+		if result != nil {
+			results = []*hop.TraceResult{result}
+		}
 	}
 
 	if err != nil {
@@ -460,7 +471,7 @@ func runTrace(cmd *cobra.Command, cfg *Config) error {
 	// Export if output file specified
 	if cfg.Output != "" {
 		format := export.Format(cfg.Format)
-		if err := export.ExportToFile(cfg.Output, format, result); err != nil {
+		if err := export.ExportToFile(cfg.Output, format, results...); err != nil {
 			return fmt.Errorf("failed to export: %w", err)
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "Results exported to %s\n", cfg.Output)
@@ -849,6 +860,7 @@ func runLocalTraceSimple(ctx context.Context, cmd *cobra.Command, cfg *Config, t
 	if err != nil {
 		return nil, fmt.Errorf("trace failed: %w", err)
 	}
+	result.Target = cfg.Target
 
 	// Print summary
 	if result.ReachedTarget {
@@ -867,7 +879,7 @@ func runLocalTraceSimple(ctx context.Context, cmd *cobra.Command, cfg *Config, t
 
 // runGlobalPingTrace runs a traceroute via GlobalPing API.
 // Uses MTR when not in simple mode for richer statistics.
-func runGlobalPingTrace(ctx context.Context, cmd *cobra.Command, cfg *Config) (*hop.TraceResult, error) {
+func runGlobalPingTrace(ctx context.Context, cmd *cobra.Command, cfg *Config) ([]*hop.TraceResult, error) {
 	// Use MTR for richer output when not in simple mode
 	if !cfg.Simple {
 		return runGlobalPingMTR(ctx, cmd, cfg)
@@ -877,7 +889,7 @@ func runGlobalPingTrace(ctx context.Context, cmd *cobra.Command, cfg *Config) (*
 }
 
 // runGlobalPingTraceroute runs a simple traceroute via GlobalPing API.
-func runGlobalPingTraceroute(ctx context.Context, cmd *cobra.Command, cfg *Config) (*hop.TraceResult, error) {
+func runGlobalPingTraceroute(ctx context.Context, cmd *cobra.Command, cfg *Config) ([]*hop.TraceResult, error) {
 	// Create client with retry notification
 	client := newGlobalPingClient(cmd.OutOrStdout(), cfg.APIKey)
 
@@ -929,10 +941,11 @@ func runGlobalPingTraceroute(ctx context.Context, cmd *cobra.Command, cfg *Confi
 	renderer.ShowDecode = cfg.Decode
 
 	// Display results from each probe
-	var lastResult *hop.TraceResult
+	results := make([]*hop.TraceResult, 0, len(measurement.Results))
 	for _, pr := range measurement.Results {
 		result := pr.ToTraceResult(cfg.Target)
-		lastResult = result
+		result.Protocol = cfg.Protocol
+		results = append(results, result)
 
 		fmt.Fprintf(cmd.OutOrStdout(), "\n=== From %s ===\n", result.Source)
 		fmt.Fprintf(cmd.OutOrStdout(), "Target: %s (%s)\n\n", cfg.Target, result.TargetIP)
@@ -948,11 +961,11 @@ func runGlobalPingTraceroute(ctx context.Context, cmd *cobra.Command, cfg *Confi
 		}
 	}
 
-	return lastResult, nil
+	return results, nil
 }
 
 // runGlobalPingMTR runs an MTR measurement via GlobalPing API.
-func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) (*hop.TraceResult, error) {
+func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) ([]*hop.TraceResult, error) {
 	// Create client with retry notification
 	client := newGlobalPingClient(cmd.OutOrStdout(), cfg.APIKey)
 
@@ -1000,10 +1013,11 @@ func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) (*ho
 	}
 
 	// Display MTR results from each probe
-	var lastResult *hop.TraceResult
+	results := make([]*hop.TraceResult, 0, len(measurement.Results))
 	for _, pr := range measurement.Results {
 		result := pr.ToTraceResult(cfg.Target)
-		lastResult = result
+		result.Protocol = cfg.Protocol
+		results = append(results, result)
 
 		fmt.Fprintf(cmd.OutOrStdout(), "\n=== MTR from %s ===\n", result.Source)
 		fmt.Fprintf(cmd.OutOrStdout(), "Target: %s (%s)\n\n", cfg.Target, result.TargetIP)
@@ -1024,7 +1038,7 @@ func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) (*ho
 		}
 	}
 
-	return lastResult, nil
+	return results, nil
 }
 
 // fitMTRHostLabel formats host + optional ASN tag within colWidth terminal cells.
@@ -1091,6 +1105,9 @@ func displayMTRHop(w io.Writer, ttl int, mh *globalping.MTRHop) {
 	}
 }
 
+// runLocalCompareTrace allows tests to substitute the local trace in compare mode.
+var runLocalCompareTrace = runLocalTraceForCompare
+
 // runCompareMode runs local and remote traces concurrently and displays side-by-side.
 func runCompareMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 	if cfg.NoLocal {
@@ -1120,7 +1137,7 @@ func runCompareMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error 
 			localCfg := *cfg
 			localCfg.Simple = true
 			localCfg.From = ""
-			localResult, localErr = runLocalTraceForCompare(ctx, &localCfg)
+			localResult, localErr = runLocalCompareTrace(ctx, &localCfg)
 		}()
 		go func() {
 			defer wg.Done()
@@ -1145,6 +1162,7 @@ func runCompareMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error 
 		if localResult == nil {
 			fmt.Fprintf(cmd.OutOrStdout(), "\nLocal trace failed: %v\n", localErr)
 			localResult = hop.NewTraceResult(cfg.Target, "")
+			localResult.Protocol = cfg.Protocol
 		}
 		localResult.Source = "Local"
 		sources = append(sources, localResult)
@@ -1153,6 +1171,7 @@ func runCompareMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error 
 	if len(remoteResults) == 0 && !cfg.NoLocal {
 		fmt.Fprintf(cmd.OutOrStdout(), "\nRemote trace failed: %v\n", remoteErr)
 		placeholder := hop.NewTraceResult(cfg.Target, "")
+		placeholder.Protocol = cfg.Protocol
 		placeholder.Source = cfg.From
 		sources = append(sources, placeholder)
 	} else {
@@ -1165,12 +1184,25 @@ func runCompareMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error 
 
 	fmt.Fprintln(cmd.OutOrStdout())
 
+	var renderErr error
 	if cfg.Graph {
-		return display.NewGraphRenderer(cmd.OutOrStdout(), cfg.NoColor).Render(sources)
+		renderErr = display.NewGraphRenderer(cmd.OutOrStdout(), cfg.NoColor).Render(sources)
+	} else {
+		renderer := display.NewCompareRenderer(cmd.OutOrStdout(), cfg.NoColor)
+		renderErr = renderer.RenderAll(sources)
+	}
+	if renderErr != nil {
+		return renderErr
 	}
 
-	renderer := display.NewCompareRenderer(cmd.OutOrStdout(), cfg.NoColor)
-	return renderer.RenderAll(sources)
+	if cfg.Output != "" {
+		format := export.Format(cfg.Format)
+		if err := export.ExportToFile(cfg.Output, format, sources...); err != nil {
+			return fmt.Errorf("failed to export: %w", err)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "\nResults exported to %s\n", cfg.Output)
+	}
+	return nil
 }
 
 // runGraphMode runs one-shot trace(s) and renders the path graph.
@@ -1210,7 +1242,7 @@ func runGraphMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 
 	if cfg.Output != "" {
 		format := export.Format(cfg.Format)
-		if err := export.ExportToFile(cfg.Output, format, sources[len(sources)-1]); err != nil {
+		if err := export.ExportToFile(cfg.Output, format, sources...); err != nil {
 			return fmt.Errorf("failed to export: %w", err)
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "\nResults exported to %s\n", cfg.Output)
@@ -1265,6 +1297,7 @@ func runLocalTraceForCompare(ctx context.Context, cfg *Config) (*hop.TraceResult
 		return nil, fmt.Errorf("trace failed: %w", err)
 	}
 
+	result.Target = cfg.Target
 	result.TargetIP = targetIP.String()
 	return result, nil
 }
@@ -1315,6 +1348,7 @@ func runGlobalPingTraceForCompare(ctx context.Context, cmd *cobra.Command, cfg *
 	results := make([]*hop.TraceResult, len(measurement.Results))
 	for i, pr := range measurement.Results {
 		results[i] = pr.ToTraceResult(cfg.Target)
+		results[i].Protocol = cfg.Protocol
 	}
 	return results, nil
 }

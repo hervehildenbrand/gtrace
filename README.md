@@ -181,8 +181,8 @@ Use `gtrace probes` to discover probes; `--tag` uses case-insensitive substring 
 
 | Flag | Description |
 |------|-------------|
-| `-o, --output` | Export to file (format auto-detected from extension) |
-| `--format` | Explicit format: json, csv, text (or txt) |
+| `-o, --output` | Export to file (format auto-detected from extension); supported in single, `--from`, `--graph`, and `--compare` modes, exporting all probe traces |
+| `--format` | Explicit format: `json`, `csv`, `text` (or `txt`), validated upfront before tracing or touching an existing `-o` file |
 
 ### Enrichment
 
@@ -314,6 +314,10 @@ JSON includes full hop data with ASN, geolocation, timing, and detection results
 ```
 
 `pathMtu` and `mtuBlackhole` appear when MTU discovery ran (`--mtu`).
+
+- **Multi-trace JSON:** exporting more than one trace (for example, `--compare -o compare.json` or multi-location `--from`) wraps them as `{"traces": [...]}` with each trace's `source`, `target`, and `protocol`. Single-trace JSON keeps the top-level object shape above.
+- **CSV (12 columns):** `ttl`, `ip`, `hostname`, `asn`, `as_org`, `country`, `city`, `avg_rtt_ms`, `loss_percent`, `mtu`, `mtu_blackhole`, `source`. Multi-trace exports write a single header row followed by every trace's rows.
+- **Text:** includes `[MTU:N]` or `[MTU:N blackhole]` on hops with discovered MTU, `Path MTU: N` in the summary when available, and one section per source for multi-trace exports.
 
 ### Compare Local vs Remote
 

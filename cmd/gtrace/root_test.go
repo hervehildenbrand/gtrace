@@ -2,16 +2,21 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hervehildenbrand/gtrace/internal/export"
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
+	"github.com/hervehildenbrand/gtrace/pkg/hop"
 	"github.com/spf13/cobra"
 )
 
@@ -1505,5 +1510,266 @@ func TestRootCommand_PortHelpMentionsDefaults(t *testing.T) {
 	want := "Port for TCP/UDP (80 for TCP, 33434 for UDP)"
 	if f.Usage != want {
 		t.Errorf("--port usage = %q, want %q", f.Usage, want)
+	}
+}
+
+func TestRootCommand_RejectsInvalidFormatUpfront(t *testing.T) {
+	sentinel := filepath.Join(t.TempDir(), "out.dat")
+	const wantContent = "keep-me-unchanged"
+	if err := os.WriteFile(sentinel, []byte(wantContent), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	cmd := NewRootCmd("dev")
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"--format", "xml", "-o", sentinel, "--dry-run", "8.8.8.8"})
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for invalid --format xml, got nil")
+	}
+	if !strings.Contains(err.Error(), "unsupported format") {
+		t.Errorf("error = %v, want substring %q", err, "unsupported format")
+	}
+
+	got, err := os.ReadFile(sentinel)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if string(got) != wantContent {
+		t.Errorf("sentinel file content = %q, want %q", string(got), wantContent)
+	}
+
+	for _, valid := range []string{"json", "csv", "text", "txt"} {
+		t.Run("accepts "+valid, func(t *testing.T) {
+			c := NewRootCmd("dev")
+			b := new(bytes.Buffer)
+			c.SetOut(b)
+			c.SetErr(b)
+			c.SetArgs([]string{"--format", valid, "-o", sentinel, "--dry-run", "8.8.8.8"})
+			if err := c.Execute(); err != nil {
+				t.Errorf("unexpected error for valid --format %s: %v", valid, err)
+			}
+		})
+	}
+}
+
+func TestCompareMode_WritesOutput(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "POST" {
+			_ = json.NewEncoder(w).Encode(globalping.MeasurementResponse{ID: "m1", ProbesCount: 2})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "m1",
+			"status": "finished",
+			"results": []map[string]any{
+				{
+					"probe": map[string]any{"city": "Paris", "country": "FR"},
+					"result": map[string]any{
+						"status":          "finished",
+						"resolvedAddress": "203.0.113.10",
+						"hops": []map[string]any{
+							{"resolvedAddress": "198.51.100.1", "stats": map[string]any{"total": 1, "rcv": 1, "avg": 5}},
+						},
+					},
+				},
+				{
+					"probe": map[string]any{"city": "London", "country": "GB"},
+					"result": map[string]any{
+						"status":          "finished",
+						"resolvedAddress": "203.0.113.10",
+						"hops": []map[string]any{
+							{"resolvedAddress": "198.51.100.2", "stats": map[string]any{"total": 1, "rcv": 1, "avg": 8}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	origClient := newGlobalPingClient
+	newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
+		c := globalping.NewClient(apiKey)
+		c.SetBaseURL(srv.URL)
+		return c
+	}
+	defer func() { newGlobalPingClient = origClient }()
+
+	origLocal := runLocalCompareTrace
+	runLocalCompareTrace = func(ctx context.Context, cfg *Config) (*hop.TraceResult, error) {
+		tr := hop.NewTraceResult(cfg.Target, "203.0.113.10")
+		tr.Protocol = cfg.Protocol
+		h := hop.NewHop(1)
+		h.AddProbe(net.ParseIP("192.0.2.1"), 2*time.Millisecond)
+		tr.AddHop(h)
+		return tr, nil
+	}
+	defer func() { runLocalCompareTrace = origLocal }()
+
+	t.Run("local and remote", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "compare.json")
+		cmd := NewRootCmd("dev")
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cfg := &Config{
+			Target:   "example.com",
+			From:     "Paris;London",
+			Protocol: "tcp",
+			Compare:  true,
+			Output:   outPath,
+			Format:   "json",
+			NoColor:  true,
+		}
+		if err := runCompareMode(context.Background(), cmd, cfg); err != nil {
+			t.Fatalf("runCompareMode failed: %v", err)
+		}
+		data, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("ReadFile failed: %v", err)
+		}
+		var out struct {
+			Traces []export.ExportedTrace `json:"traces"`
+		}
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if len(out.Traces) != 3 {
+			t.Fatalf("got %d traces, want 3 (Local + Paris + London): %s", len(out.Traces), string(data))
+		}
+		if out.Traces[0].Source != "Local" || out.Traces[1].Source != "Paris, FR" || out.Traces[2].Source != "London, GB" {
+			t.Errorf("sources = [%q, %q, %q], want [Local, Paris, FR, London, GB]",
+				out.Traces[0].Source, out.Traces[1].Source, out.Traces[2].Source)
+		}
+		for i, tr := range out.Traces {
+			if tr.Target != "example.com" || tr.Protocol != "tcp" {
+				t.Errorf("trace %d target/protocol = %q/%q, want example.com/tcp", i, tr.Target, tr.Protocol)
+			}
+		}
+	})
+
+	t.Run("no-local via CLI", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "nolocal.json")
+		cmd := NewRootCmd("dev")
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cmd.SetArgs([]string{"example.com", "--no-local", "--from", "Paris;London", "--protocol", "udp", "-o", outPath})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		data, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("ReadFile failed: %v", err)
+		}
+		var out struct {
+			Traces []export.ExportedTrace `json:"traces"`
+		}
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if len(out.Traces) != 2 {
+			t.Fatalf("got %d traces, want 2: %s", len(out.Traces), string(data))
+		}
+		for i, tr := range out.Traces {
+			if tr.Target != "example.com" || tr.Protocol != "udp" {
+				t.Errorf("trace %d target/protocol = %q/%q, want example.com/udp", i, tr.Target, tr.Protocol)
+			}
+		}
+	})
+}
+
+func TestRemoteModes_ExportAllTraces(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "POST" {
+			_ = json.NewEncoder(w).Encode(globalping.MeasurementResponse{ID: "m1", ProbesCount: 2})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "m1",
+			"status": "finished",
+			"results": []map[string]any{
+				{
+					"probe": map[string]any{"city": "Paris", "country": "FR"},
+					"result": map[string]any{
+						"status":          "finished",
+						"resolvedAddress": "203.0.113.10",
+						"hops": []map[string]any{
+							{"resolvedAddress": "198.51.100.1", "stats": map[string]any{"total": 1, "rcv": 1, "avg": 5}},
+						},
+					},
+				},
+				{
+					"probe": map[string]any{"city": "Tokyo", "country": "JP"},
+					"result": map[string]any{
+						"status":          "finished",
+						"resolvedAddress": "203.0.113.10",
+						"hops": []map[string]any{
+							{"resolvedAddress": "198.51.100.2", "stats": map[string]any{"total": 1, "rcv": 1, "avg": 12}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	origClient := newGlobalPingClient
+	newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
+		c := globalping.NewClient(apiKey)
+		c.SetBaseURL(srv.URL)
+		return c
+	}
+	defer func() { newGlobalPingClient = origClient }()
+
+	modes := []struct {
+		name      string
+		args      []string
+		wantProto string
+	}{
+		{"globalping simple", []string{"example.com", "--from", "Paris;Tokyo", "--simple", "--protocol", "udp"}, "udp"},
+		{"globalping mtr", []string{"example.com", "--from", "Paris;Tokyo", "--protocol", "tcp"}, "tcp"},
+		{"globalping graph", []string{"example.com", "--from", "Paris;Tokyo", "--graph", "--protocol", "icmp"}, "icmp"},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			outPath := filepath.Join(t.TempDir(), "out.json")
+			cmd := NewRootCmd("dev")
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cmd.SetArgs(append(tc.args, "-o", outPath))
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			data, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatalf("ReadFile failed: %v", err)
+			}
+			var out struct {
+				Traces []export.ExportedTrace `json:"traces"`
+			}
+			if err := json.Unmarshal(data, &out); err != nil {
+				t.Fatalf("invalid JSON: %v", err)
+			}
+			if len(out.Traces) != 2 {
+				t.Fatalf("got %d traces, want 2: %s", len(out.Traces), string(data))
+			}
+			if out.Traces[0].Source != "Paris, FR" || out.Traces[1].Source != "Tokyo, JP" {
+				t.Errorf("sources = [%q, %q], want [Paris, FR, Tokyo, JP]", out.Traces[0].Source, out.Traces[1].Source)
+			}
+			for i, tr := range out.Traces {
+				if tr.Target != "example.com" || tr.Protocol != tc.wantProto {
+					t.Errorf("trace %d target/protocol = %q/%q, want example.com/%s", i, tr.Target, tr.Protocol, tc.wantProto)
+				}
+			}
+		})
 	}
 }
