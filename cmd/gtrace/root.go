@@ -256,6 +256,11 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 				}
 			}
 
+			// Validate interval upfront (including --dry-run)
+			if _, err := parseInterval(cfg.Interval); err != nil {
+				return err
+			}
+
 			// Validate trace config bounds and combinations (including --dry-run)
 			if err := validateTraceConfig(&cfg); err != nil {
 				return err
@@ -1371,17 +1376,48 @@ func parseLossThreshold(s string) (float64, error) {
 	return strconv.ParseFloat(s, 64)
 }
 
-// runMonitor runs continuous monitoring mode.
-func runMonitor(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
-	// Parse thresholds
+func parseInterval(s string) (time.Duration, error) {
+	interval, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid interval: %w", err)
+	}
+	if interval <= 0 {
+		return 0, fmt.Errorf("--interval must be > 0 (got %s)", s)
+	}
+	return interval, nil
+}
+
+func buildMonitorConfig(cmd *cobra.Command, cfg *Config) (*monitor.Config, error) {
 	latencyThreshold, err := parseLatencyThreshold(cfg.AlertLatency)
 	if err != nil {
-		return fmt.Errorf("invalid latency threshold: %w", err)
+		return nil, fmt.Errorf("invalid latency threshold: %w", err)
 	}
 
 	lossThreshold, err := parseLossThreshold(cfg.AlertLoss)
 	if err != nil {
-		return fmt.Errorf("invalid loss threshold: %w", err)
+		return nil, fmt.Errorf("invalid loss threshold: %w", err)
+	}
+
+	monCfg := monitor.DefaultConfig()
+	monCfg.LatencyThreshold = latencyThreshold
+	monCfg.LossThreshold = lossThreshold
+
+	if cmd.Flags().Changed("interval") {
+		interval, err := parseInterval(cfg.Interval)
+		if err != nil {
+			return nil, err
+		}
+		monCfg.Interval = interval
+	}
+
+	return monCfg, nil
+}
+
+// runMonitor runs continuous monitoring mode.
+func runMonitor(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
+	monCfg, err := buildMonitorConfig(cmd, cfg)
+	if err != nil {
+		return err
 	}
 
 	// Parse trace timeout
@@ -1419,11 +1455,6 @@ func runMonitor(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 	// Create enricher (unless offline mode)
 	enricher := newEnricher(cfg.Offline)
 
-	// Create monitor config
-	monCfg := monitor.DefaultConfig()
-	monCfg.LatencyThreshold = latencyThreshold
-	monCfg.LossThreshold = lossThreshold
-
 	// Create monitor
 	mon := monitor.NewMonitor(monCfg)
 
@@ -1436,11 +1467,11 @@ func runMonitor(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 
 	fmt.Fprintf(cmd.OutOrStdout(), "Monitoring %s (%s), interval %v\n",
 		cfg.Target, targetIP, monCfg.Interval)
-	if latencyThreshold > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "  Latency alert threshold: %v\n", latencyThreshold)
+	if monCfg.LatencyThreshold > 0 {
+		fmt.Fprintf(cmd.OutOrStdout(), "  Latency alert threshold: %v\n", monCfg.LatencyThreshold)
 	}
-	if lossThreshold > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "  Loss alert threshold: %.1f%%\n", lossThreshold)
+	if monCfg.LossThreshold > 0 {
+		fmt.Fprintf(cmd.OutOrStdout(), "  Loss alert threshold: %.1f%%\n", monCfg.LossThreshold)
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "Press Ctrl+C to stop")
 	fmt.Fprintln(cmd.OutOrStdout())

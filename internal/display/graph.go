@@ -3,11 +3,13 @@ package display
 import (
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 	"golang.org/x/term"
 )
@@ -50,6 +52,9 @@ func (g *pathGraph) touchNode(n *graphNode, source int) {
 	existing.sources[source] = true
 	if n.depth > existing.depth {
 		existing.depth = n.depth
+	}
+	if existing.enrich == (hop.Enrichment{}) && n.enrich != (hop.Enrichment{}) {
+		existing.enrich = n.enrich
 	}
 }
 
@@ -169,6 +174,48 @@ func distinctIPs(h *hop.Hop) []string {
 	return ips
 }
 
+func isPrivateNodeIP(ip string) bool {
+	parsed := net.ParseIP(ip)
+	return parsed != nil && (enrich.IsPrivateIP(parsed) || parsed.IsLinkLocalUnicast())
+}
+
+// sharedPrivateIPs returns private, CGNAT, or link-local IPs seen by more than
+// one source so those hops stay isolated per source instead of merging.
+func sharedPrivateIPs(results []*hop.TraceResult) map[string]bool {
+	if len(results) <= 1 {
+		return nil
+	}
+	seenBy := map[string]int{}
+	shared := map[string]bool{}
+	for i, tr := range results {
+		inSrc := map[string]bool{}
+		for _, h := range tr.Hops {
+			if allTimeout(h) {
+				continue
+			}
+			for _, ip := range distinctIPs(h) {
+				if !isPrivateNodeIP(ip) || inSrc[ip] {
+					continue
+				}
+				inSrc[ip] = true
+				if _, ok := seenBy[ip]; ok {
+					shared[ip] = true
+				} else {
+					seenBy[ip] = i
+				}
+			}
+		}
+	}
+	return shared
+}
+
+func nodeKey(source int, ip string, sharedPrivate map[string]bool) string {
+	if sharedPrivate[ip] {
+		return fmt.Sprintf("p:%d:%s", source, ip)
+	}
+	return ip
+}
+
 // buildGraph merges trace results into a path DAG. Consecutive hops connect
 // per-flow when FlowIDs were tracked (--ecmp-flows), else as a full mesh.
 func buildGraph(results []*hop.TraceResult) *pathGraph {
@@ -177,6 +224,7 @@ func buildGraph(results []*hop.TraceResult) *pathGraph {
 		edges:        map[[2]string]map[int]bool{},
 		sourceLabels: make([]string, len(results)),
 	}
+	sharedPrivate := sharedPrivateIPs(results)
 
 	for i, tr := range results {
 		label := tr.Source
@@ -215,20 +263,26 @@ func buildGraph(results []*hop.TraceResult) *pathGraph {
 			} else {
 				ips := distinctIPs(h)
 				ecmp := len(ips) > 1
+				primaryIP := ""
+				if p := h.PrimaryIP(); p != nil {
+					primaryIP = p.String()
+				}
 				for _, ip := range ips {
-					key := ip
+					key := nodeKey(i, ip, sharedPrivate)
 					if n := visits[ip]; n > 0 {
-						key = fmt.Sprintf("%s#%d", ip, n)
+						key = fmt.Sprintf("%s#%d", key, n)
 					}
 					node := &graphNode{
 						key:     key,
 						label:   ip,
-						enrich:  h.Enrichment,
 						ttl:     h.TTL,
 						rtts:    probeRTTs(h, ip, ecmp),
 						depth:   h.TTL,
 						hasMPLS: len(h.MPLS) > 0,
 						nat:     h.NAT,
+					}
+					if ip == primaryIP {
+						node.enrich = h.Enrichment
 					}
 					if !ecmp {
 						// Loss is per-hop; with ECMP siblings it cannot be
@@ -247,7 +301,7 @@ func buildGraph(results []*hop.TraceResult) *pathGraph {
 		}
 
 		if tr.ReachedTarget {
-			if n := g.nodes[tr.TargetIP]; n != nil {
+			if n := g.nodes[nodeKey(i, tr.TargetIP, sharedPrivate)]; n != nil && n.sources[i] {
 				n.isTarget = true
 			}
 		}
@@ -404,13 +458,16 @@ func singleSource(sources map[int]bool) int {
 // layoutRows walks the ordered nodes and produces rows with lane glyphs.
 // Merge connectors precede a node's row; fork connectors follow it.
 func layoutRows(g *pathGraph, order []string, nSources int) []graphRow {
-	out := map[string][]string{}
-	for e := range g.edges {
-		out[e[0]] = append(out[e[0]], e[1])
-	}
 	pos := make(map[string]int, len(order))
 	for i, k := range order {
 		pos[k] = i
+	}
+	out := map[string][]string{}
+	for e := range g.edges {
+		if pos[e[1]] <= pos[e[0]] {
+			continue
+		}
+		out[e[0]] = append(out[e[0]], e[1])
 	}
 	for k := range out {
 		ts := out[k]

@@ -4,6 +4,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
@@ -60,15 +61,19 @@ type ChangeCallback func([]Change)
 
 // Monitor performs continuous traceroute monitoring.
 type Monitor struct {
-	config   *Config
-	callback ChangeCallback
-	previous *hop.TraceResult
+	config        *Config
+	callback      ChangeCallback
+	previous      *hop.TraceResult
+	latencyActive map[int]bool
+	lossActive    map[int]bool
 }
 
 // NewMonitor creates a new monitor with the given configuration.
 func NewMonitor(cfg *Config) *Monitor {
 	return &Monitor{
-		config: cfg,
+		config:        cfg,
+		latencyActive: make(map[int]bool),
+		lossActive:    make(map[int]bool),
 	}
 }
 
@@ -79,8 +84,17 @@ func (m *Monitor) SetCallback(cb ChangeCallback) {
 
 // DetectChanges compares two traces and returns detected changes.
 func (m *Monitor) DetectChanges(prev, curr *hop.TraceResult) []Change {
-	if prev == nil {
+	if curr == nil {
 		return nil
+	}
+	if prev == nil {
+		var changes []Change
+		for i, currHop := range curr.Hops {
+			if currHop != nil {
+				changes = append(changes, m.checkThresholds(i+1, nil, currHop)...)
+			}
+		}
+		return changes
 	}
 
 	var changes []Change
@@ -108,6 +122,64 @@ func (m *Monitor) DetectChanges(prev, curr *hop.TraceResult) []Change {
 	return changes
 }
 
+// checkThresholds alerts once per hop when latency or loss crosses above its
+// configured threshold and resets after recovering to or below the threshold.
+func (m *Monitor) checkThresholds(hopNum int, prev, curr *hop.Hop) []Change {
+	var changes []Change
+
+	if m.config.LatencyThreshold > 0 {
+		currRTT := curr.AvgRTT()
+		if currRTT > m.config.LatencyThreshold {
+			if !m.latencyActive[hopNum] {
+				m.latencyActive[hopNum] = true
+				var prevRTT time.Duration
+				msg := fmt.Sprintf("Latency %.1fms exceeded threshold %.1fms", msec(currRTT), msec(m.config.LatencyThreshold))
+				if prev != nil {
+					prevRTT = prev.AvgRTT()
+					msg = fmt.Sprintf("Latency increased from %.1fms to %.1fms (threshold: %.1fms)", msec(prevRTT), msec(currRTT), msec(m.config.LatencyThreshold))
+				}
+				changes = append(changes, Change{
+					Type:      ChangeTypeLatency,
+					Hop:       hopNum,
+					Message:   msg,
+					Timestamp: time.Now(),
+					OldValue:  prevRTT,
+					NewValue:  currRTT,
+				})
+			}
+		} else {
+			delete(m.latencyActive, hopNum)
+		}
+	}
+
+	if m.config.LossThreshold > 0 {
+		currLoss := curr.LossPercent()
+		if currLoss > m.config.LossThreshold {
+			if !m.lossActive[hopNum] {
+				m.lossActive[hopNum] = true
+				var prevLoss float64
+				msg := fmt.Sprintf("Loss %.1f%% exceeded threshold %.1f%%", currLoss, m.config.LossThreshold)
+				if prev != nil {
+					prevLoss = prev.LossPercent()
+					msg = fmt.Sprintf("Loss increased from %.1f%% to %.1f%% (threshold: %.1f%%)", prevLoss, currLoss, m.config.LossThreshold)
+				}
+				changes = append(changes, Change{
+					Type:      ChangeTypeLoss,
+					Hop:       hopNum,
+					Message:   msg,
+					Timestamp: time.Now(),
+					OldValue:  prevLoss,
+					NewValue:  currLoss,
+				})
+			}
+		} else {
+			delete(m.lossActive, hopNum)
+		}
+	}
+
+	return changes
+}
+
 // compareHops compares two hops and returns changes.
 func (m *Monitor) compareHops(hopNum int, prev, curr *hop.Hop) []Change {
 	var changes []Change
@@ -120,11 +192,14 @@ func (m *Monitor) compareHops(hopNum int, prev, curr *hop.Hop) []Change {
 			Message:   fmt.Sprintf("New hop appeared: %s", formatIP(curr.PrimaryIP())),
 			Timestamp: time.Now(),
 		})
+		changes = append(changes, m.checkThresholds(hopNum, nil, curr)...)
 		return changes
 	}
 
 	// Hop disappeared
 	if prev != nil && curr == nil {
+		delete(m.latencyActive, hopNum)
+		delete(m.lossActive, hopNum)
 		changes = append(changes, Change{
 			Type:      ChangeTypeRoute,
 			Hop:       hopNum,
@@ -138,10 +213,11 @@ func (m *Monitor) compareHops(hopNum int, prev, curr *hop.Hop) []Change {
 		return changes
 	}
 
+	prevIP := prev.PrimaryIP()
+	currIP := curr.PrimaryIP()
+
 	// Route change (IP changed)
 	if m.config.AlertOnRoute {
-		prevIP := prev.PrimaryIP()
-		currIP := curr.PrimaryIP()
 		if prevIP != nil && currIP != nil && !prevIP.Equal(currIP) {
 			changes = append(changes, Change{
 				Type:      ChangeTypeRoute,
@@ -154,40 +230,10 @@ func (m *Monitor) compareHops(hopNum int, prev, curr *hop.Hop) []Change {
 		}
 	}
 
-	// Latency change
-	if m.config.LatencyThreshold > 0 {
-		prevRTT := prev.AvgRTT()
-		currRTT := curr.AvgRTT()
-		if currRTT > m.config.LatencyThreshold && currRTT > prevRTT {
-			changes = append(changes, Change{
-				Type:      ChangeTypeLatency,
-				Hop:       hopNum,
-				Message:   fmt.Sprintf("Latency increased from %.1fms to %.1fms (threshold: %.1fms)", msec(prevRTT), msec(currRTT), msec(m.config.LatencyThreshold)),
-				Timestamp: time.Now(),
-				OldValue:  prevRTT,
-				NewValue:  currRTT,
-			})
-		}
-	}
-
-	// Loss change
-	if m.config.LossThreshold > 0 {
-		prevLoss := prev.LossPercent()
-		currLoss := curr.LossPercent()
-		if currLoss > m.config.LossThreshold && currLoss > prevLoss {
-			changes = append(changes, Change{
-				Type:      ChangeTypeLoss,
-				Hop:       hopNum,
-				Message:   fmt.Sprintf("Loss increased from %.1f%% to %.1f%% (threshold: %.1f%%)", prevLoss, currLoss, m.config.LossThreshold),
-				Timestamp: time.Now(),
-				OldValue:  prevLoss,
-				NewValue:  currLoss,
-			})
-		}
-	}
+	changes = append(changes, m.checkThresholds(hopNum, prev, curr)...)
 
 	// MPLS change
-	if m.config.AlertOnMPLS {
+	if m.config.AlertOnMPLS && prevIP != nil && currIP != nil {
 		if !mplsEqual(prev.MPLS, curr.MPLS) {
 			changes = append(changes, Change{
 				Type:      ChangeTypeMPLS,
@@ -225,6 +271,9 @@ func (m *Monitor) Run(ctx context.Context, traceFn func(context.Context) (*hop.T
 	if err != nil {
 		return fmt.Errorf("initial trace failed: %w", err)
 	}
+	if changes := m.DetectChanges(nil, result); len(changes) > 0 && m.callback != nil {
+		m.callback(changes)
+	}
 	m.previous = result
 
 	for {
@@ -250,11 +299,11 @@ func (m *Monitor) Run(ctx context.Context, traceFn func(context.Context) (*hop.T
 
 // Helper functions
 
-func formatIP(ip interface{}) string {
+func formatIP(ip net.IP) string {
 	if ip == nil {
 		return "*"
 	}
-	return fmt.Sprintf("%v", ip)
+	return ip.String()
 }
 
 func msec(d time.Duration) float64 {

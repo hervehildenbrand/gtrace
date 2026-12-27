@@ -1773,3 +1773,73 @@ func TestRemoteModes_ExportAllTraces(t *testing.T) {
 		})
 	}
 }
+
+func TestMonitorInterval(t *testing.T) {
+	t.Run("explicit interval 5s", func(t *testing.T) {
+		cmd := NewRootCmd("dev")
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cmd.SetArgs([]string{"example.com", "--monitor", "--interval", "5s", "--dry-run"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		interval, _ := cmd.Flags().GetString("interval")
+		monCfg, err := buildMonitorConfig(cmd, &Config{Interval: interval})
+		if err != nil {
+			t.Fatalf("buildMonitorConfig failed: %v", err)
+		}
+		if monCfg.Interval != 5*time.Second {
+			t.Errorf("monCfg.Interval = %v, want 5s", monCfg.Interval)
+		}
+	})
+
+	t.Run("omitted interval defaults to 10s", func(t *testing.T) {
+		cmd := NewRootCmd("dev")
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cmd.SetArgs([]string{"example.com", "--monitor", "--dry-run"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		interval, _ := cmd.Flags().GetString("interval")
+		monCfg, err := buildMonitorConfig(cmd, &Config{Interval: interval})
+		if err != nil {
+			t.Fatalf("buildMonitorConfig failed: %v", err)
+		}
+		if monCfg.Interval != 10*time.Second {
+			t.Errorf("monCfg.Interval = %v, want 10s", monCfg.Interval)
+		}
+	})
+
+	t.Run("zero interval rejected", func(t *testing.T) {
+		cmd := NewRootCmd("dev")
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cmd.SetArgs([]string{"example.com", "--monitor", "--interval", "0s", "--dry-run"})
+		err := cmd.Execute()
+		if err == nil {
+			t.Fatal("expected error for --interval 0s, got nil")
+		}
+		if !strings.Contains(err.Error(), "interval") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "interval")
+		}
+	})
+
+	t.Run("negative interval rejected", func(t *testing.T) {
+		cmd := NewRootCmd("dev")
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cmd.SetArgs([]string{"example.com", "--monitor", "--interval", "-1s", "--dry-run"})
+		err := cmd.Execute()
+		if err == nil {
+			t.Fatal("expected error for --interval -1s, got nil")
+		}
+		if !strings.Contains(err.Error(), "interval") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "interval")
+		}
+	})
+}
