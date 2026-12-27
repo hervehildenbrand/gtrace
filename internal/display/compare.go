@@ -201,8 +201,8 @@ func (r *CompareRenderer) renderStacked(sources []*hop.TraceResult) error {
 
 		// Top border with title: ╭─ Name ─────────╮
 		title := fmt.Sprintf("─ %s ", name)
-		titleRuneLen := runeDisplayWidth(title)
-		fillLen := boxWidth - titleRuneLen - 1 // -1 for ╭
+		titleWidth := lipgloss.Width(title)
+		fillLen := boxWidth - titleWidth
 		if fillLen < 1 {
 			fillLen = 1
 		}
@@ -212,7 +212,7 @@ func (r *CompareRenderer) renderStacked(sources []*hop.TraceResult) error {
 		// Content rows
 		for _, h := range src.Hops {
 			cell := r.formatHopCell(h, contentWidth, maxRTT, common, h.TTL)
-			line := fmt.Sprintf("│  %s  │", padToWidth(cell, contentWidth))
+			line := fmt.Sprintf("│  %s  │", FitText(cell, contentWidth))
 			fmt.Fprintln(r.writer, r.colorize(line, i))
 		}
 
@@ -222,7 +222,7 @@ func (r *CompareRenderer) renderStacked(sources []*hop.TraceResult) error {
 
 		// Summary line
 		summary := r.formatSummary(src)
-		summaryLine := fmt.Sprintf("│  %s  │", padToWidth(summary, contentWidth))
+		summaryLine := fmt.Sprintf("│  %s  │", FitText(summary, contentWidth))
 		fmt.Fprintln(r.writer, r.colorize(summaryLine, i))
 
 		// Bottom border: ╰──────────────────╯
@@ -235,15 +235,6 @@ func (r *CompareRenderer) renderStacked(sources []*hop.TraceResult) error {
 	}
 
 	return nil
-}
-
-// padToWidth pads a string with spaces to exactly width display columns.
-func padToWidth(s string, width int) string {
-	displayLen := runeDisplayWidth(s)
-	if displayLen >= width {
-		return s
-	}
-	return s + strings.Repeat(" ", width-displayLen)
 }
 
 // formatHopCell formats a single hop within a column of given width.

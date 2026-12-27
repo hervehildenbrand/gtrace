@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -1111,6 +1113,12 @@ func TestRootCommand_ValidatesTraceConfigInDryRun(t *testing.T) {
 }
 
 func TestRootCommand_RejectsInvalidCyclesCombinations(t *testing.T) {
+	sentinelPath := filepath.Join(t.TempDir(), "out.json")
+	const sentinelContent = "keep-me-unchanged"
+	if err := os.WriteFile(sentinelPath, []byte(sentinelContent), 0o600); err != nil {
+		t.Fatalf("failed to write sentinel file: %v", err)
+	}
+
 	tests := []struct {
 		name string
 		args []string
@@ -1122,7 +1130,7 @@ func TestRootCommand_RejectsInvalidCyclesCombinations(t *testing.T) {
 		{"cycles with graph", []string{"example.com", "--cycles", "3", "--graph", "--dry-run"}, "--graph"},
 		{"cycles with compare", []string{"example.com", "--cycles", "3", "--compare", "--from", "Paris", "--dry-run"}, "--compare"},
 		{"cycles with from", []string{"example.com", "--cycles", "3", "--from", "Paris", "--dry-run"}, "--from"},
-		{"cycles with output", []string{"example.com", "--cycles", "3", "-o", "out.json", "--dry-run"}, "-o"},
+		{"cycles with output", []string{"example.com", "--cycles", "3", "-o", sentinelPath, "--dry-run"}, "-o"},
 	}
 
 	for _, tt := range tests {
@@ -1141,5 +1149,13 @@ func TestRootCommand_RejectsInvalidCyclesCombinations(t *testing.T) {
 				t.Errorf("error = %v, want substring %q", err, tt.want)
 			}
 		})
+	}
+
+	got, err := os.ReadFile(sentinelPath)
+	if err != nil {
+		t.Fatalf("failed to read sentinel file: %v", err)
+	}
+	if string(got) != sentinelContent {
+		t.Errorf("sentinel file content = %q, want %q", string(got), sentinelContent)
 	}
 }

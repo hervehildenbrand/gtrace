@@ -476,6 +476,24 @@ func newEnrichLookup(enricher enrich.EnricherInterface) func(context.Context, ne
 	}
 }
 
+func probeResultToMsg(pr trace.ProbeResult) display.ProbeResultMsg {
+	return display.ProbeResultMsg{
+		TTL:           pr.TTL,
+		IP:            pr.IP,
+		RTT:           pr.RTT,
+		Timeout:       pr.Timeout,
+		MPLS:          pr.MPLS,
+		ICMPType:      pr.ICMPType,
+		ICMPCode:      pr.ICMPCode,
+		OriginalTTL:   pr.OriginalTTL,
+		FlowID:        pr.FlowID,
+		TransportInfo: pr.TransportInfo,
+		MTU:           pr.MTU,
+		MTUBlackhole:  pr.MTUBlackhole,
+		NAT:           pr.NAT,
+	}
+}
+
 // runLocalTraceMTR runs a continuous MTR-style trace with the TUI.
 func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enricher enrich.EnricherInterface, targetIP net.IP, timeout time.Duration) (*hop.TraceResult, error) {
 	// Parse interval
@@ -514,7 +532,6 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 	events := make(chan tea.Msg, 128)
 	tuiDone := make(chan struct{})
 	tracerDone := make(chan struct{})
-	var traceFinished atomic.Bool
 
 	// Bounded async enrichment pool (max 8 workers, one lookup per unique IP)
 	enrichPool := display.NewEnrichmentPool(mtrCtx, events, 8, newEnrichLookup(enricher))
@@ -525,21 +542,7 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 		defer close(events)
 
 		probeCallback := func(pr trace.ProbeResult) {
-			msg := display.ProbeResultMsg{
-				TTL:           pr.TTL,
-				IP:            pr.IP,
-				RTT:           pr.RTT,
-				Timeout:       pr.Timeout,
-				MPLS:          pr.MPLS,
-				ICMPType:      pr.ICMPType,
-				ICMPCode:      pr.ICMPCode,
-				OriginalTTL:   pr.OriginalTTL,
-				FlowID:        pr.FlowID,
-				TransportInfo: pr.TransportInfo,
-				MTU:           pr.MTU,
-				MTUBlackhole:  pr.MTUBlackhole,
-				NAT:           pr.NAT,
-			}
+			msg := probeResultToMsg(pr)
 
 			select {
 			case events <- msg:
@@ -560,10 +563,10 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 		}
 
 		runErr := ct.Run(mtrCtx, targetIP, probeCallback, cycleCallback)
-		enrichPool.Wait()
-		if runErr == nil {
-			traceFinished.Store(true)
+		if runErr != nil {
+			cancel()
 		}
+		enrichPool.Wait()
 		select {
 		case events <- display.RunDoneMsg{TargetIndex: 0, Err: runErr}:
 		case <-tuiDone:
@@ -579,7 +582,7 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Cycles > 0 && traceFinished.Load() && finalView != "" {
+	if finalView != "" {
 		fmt.Fprintln(cmd.OutOrStdout(), finalView)
 	}
 
@@ -637,7 +640,6 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 	tuiDone := make(chan struct{})
 	tracerDone := make(chan struct{})
 	var paused atomic.Bool
-	var completedTargets atomic.Int64
 
 	// Bounded async enrichment pool (max 8 workers, one lookup per unique IP)
 	enrichPool := display.NewEnrichmentPool(mtrCtx, events, 8, newEnrichLookup(enricher))
@@ -655,21 +657,7 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 		probeCallback := func(targetIndex int, pr trace.ProbeResult) {
 			msg := display.MultiProbeResultMsg{
 				TargetIndex: targetIndex,
-				Probe: display.ProbeResultMsg{
-					TTL:           pr.TTL,
-					IP:            pr.IP,
-					RTT:           pr.RTT,
-					Timeout:       pr.Timeout,
-					MPLS:          pr.MPLS,
-					ICMPType:      pr.ICMPType,
-					ICMPCode:      pr.ICMPCode,
-					OriginalTTL:   pr.OriginalTTL,
-					FlowID:        pr.FlowID,
-					TransportInfo: pr.TransportInfo,
-					MTU:           pr.MTU,
-					MTUBlackhole:  pr.MTUBlackhole,
-					NAT:           pr.NAT,
-				},
+				Probe:       probeResultToMsg(pr),
 			}
 
 			select {
@@ -698,7 +686,6 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 		var completed []int
 		doneCallback := func(targetIndex int, err error) {
 			if err == nil {
-				completedTargets.Add(1)
 				doneMu.Lock()
 				completed = append(completed, targetIndex)
 				doneMu.Unlock()
@@ -711,6 +698,9 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 		}
 
 		mct.Run(mtrCtx, probeCallback, cycleCallback, doneCallback)
+		if len(completed) < len(targets) {
+			cancel()
+		}
 		enrichPool.Wait()
 		for _, targetIndex := range completed {
 			select {
@@ -729,7 +719,7 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Cycles > 0 && completedTargets.Load() == int64(len(targets)) && finalView != "" {
+	if finalView != "" {
 		fmt.Fprintln(cmd.OutOrStdout(), finalView)
 	}
 

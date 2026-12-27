@@ -474,8 +474,13 @@ func TestContinuousTracer_LaterErrors_WaitInterval(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
+	start := time.Now()
 	_ = ct.Run(ctx, net.ParseIP("192.0.2.1"), nil, nil)
+	elapsed := time.Since(start)
 
+	if elapsed < 3*20*time.Millisecond {
+		t.Errorf("expected later errors to wait interval (elapsed >= 60ms), took %v", elapsed)
+	}
 	if got := traceCalls.Load(); got > 6 {
 		t.Errorf("expected at most 6 trace calls in 100ms with 20ms interval, got %d", got)
 	}

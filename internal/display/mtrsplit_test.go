@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,11 +111,16 @@ func TestSplitMTRModel_ViewContainsBothTargets(t *testing.T) {
 
 func TestSplitMTRModel_PauseToggle(t *testing.T) {
 	model := NewSplitMTRModel([]string{"a", "b"}, []string{"1.1.1.1", "2.2.2.2"})
+	var paused atomic.Bool
+	model.pausedAtomic = &paused
 
 	// Press 'p' to pause all
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
 	model = updated.(*SplitMTRModel)
 
+	if !paused.Load() {
+		t.Error("expected pausedAtomic to be true after first 'p'")
+	}
 	for i, m := range model.models {
 		if !m.paused {
 			t.Errorf("target %d should be paused", i)
@@ -125,6 +131,9 @@ func TestSplitMTRModel_PauseToggle(t *testing.T) {
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
 	model = updated.(*SplitMTRModel)
 
+	if paused.Load() {
+		t.Error("expected pausedAtomic to be false after second 'p'")
+	}
 	for i, m := range model.models {
 		if m.paused {
 			t.Errorf("target %d should be unpaused", i)
@@ -158,6 +167,7 @@ func TestSplitMTRModel_ResetAll(t *testing.T) {
 
 func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 	model := NewSplitMTRModel([]string{"a", "b"}, []string{"192.0.2.1", "192.0.2.2"})
+	model.width = 120
 	wantErr := errors.New("target 0 failed")
 
 	// Target 0 finishes with error; target 1 is still active.
@@ -166,8 +176,18 @@ func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("expected nil command when only 1 of 2 targets finished")
 	}
+	if model.models[0].running {
+		t.Error("expected failed target 0 running=false")
+	}
+	if !errors.Is(model.models[0].err, wantErr) {
+		t.Errorf("expected target 0 model error %v, got %v", wantErr, model.models[0].err)
+	}
+	view := model.View()
+	if !strings.Contains(view, wantErr.Error()) {
+		t.Errorf("expected failed target 0 error %q visible in split view, got:\n%s", wantErr.Error(), view)
+	}
 
-	// Healthy target 1 keeps accepting probes and cycles.
+	// Healthy target 1 keeps accepting probes and cycles while target 0 error stays visible.
 	updated, _ = model.Update(MultiProbeResultMsg{
 		TargetIndex: 1,
 		Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.2"), RTT: 5 * time.Millisecond},
@@ -177,6 +197,10 @@ func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 	model = updated.(*SplitMTRModel)
 	if model.models[1].cycles != 1 {
 		t.Errorf("expected healthy target 1 cycles=1, got %d", model.models[1].cycles)
+	}
+	view = model.View()
+	if !strings.Contains(view, wantErr.Error()) || !strings.Contains(view, "192.0.2.2") {
+		t.Errorf("expected target 0 error and healthy target 1 data both visible, got:\n%s", view)
 	}
 
 	// When target 1 also finishes, model quits.
@@ -190,6 +214,29 @@ func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 	}
 	if !errors.Is(model.errs[0], wantErr) {
 		t.Errorf("expected target 0 error %v, got %v", wantErr, model.errs[0])
+	}
+	if model.completed {
+		t.Error("expected completed=false when one target errored")
+	}
+	finalView := model.View()
+	if strings.Contains(finalView, "Press 'e' expand ECMP") {
+		t.Errorf("expected interactive footer omitted after all targets finish, got:\n%s", finalView)
+	}
+
+	// Clean completion sets completed=true and omits footer.
+	clean := NewSplitMTRModel([]string{"a", "b"}, []string{"192.0.2.1", "192.0.2.2"})
+	clean.width = 120
+	u, _ := clean.Update(RunDoneMsg{TargetIndex: 0, Err: nil})
+	u, cmd = u.Update(RunDoneMsg{TargetIndex: 1, Err: nil})
+	clean = u.(*SplitMTRModel)
+	if cmd == nil || cmd() != tea.Quit() {
+		t.Fatal("expected tea.Quit when both targets finish cleanly")
+	}
+	if !clean.completed {
+		t.Error("expected completed=true when all targets finish with nil error")
+	}
+	if strings.Contains(clean.View(), "Press 'e' expand ECMP") {
+		t.Errorf("expected interactive footer omitted on clean split completion, got:\n%s", clean.View())
 	}
 }
 
@@ -272,6 +319,17 @@ func TestSplitMTR_KeysChangeView(t *testing.T) {
 	view = m.(*SplitMTRModel).View()
 	if !strings.Contains(view, "192.0.2.21") || strings.Contains(view, "gw.example") {
 		t.Errorf("IP view after 'n' should show IP and not hostname, got:\n%s", view)
+	}
+
+	// Press 'n' again -> Both mode
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	split := m.(*SplitMTRModel)
+	if split.models[0].displayMode != DisplayModeBoth {
+		t.Errorf("expected DisplayModeBoth after second 'n', got %v", split.models[0].displayMode)
+	}
+	view = split.View()
+	if !strings.Contains(view, "[Both]") || !strings.Contains(view, "192.0.2.21 (") {
+		t.Errorf("Both view after second 'n' should show [Both] and IP with hostname prefix, got:\n%s", view)
 	}
 
 	// Press 'e' -> expand ECMP sub-rows

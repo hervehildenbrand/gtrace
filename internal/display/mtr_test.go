@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -160,6 +161,8 @@ func TestMTRModel_KeyMsg_Quit(t *testing.T) {
 
 func TestMTRModel_KeyMsg_Pause(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
+	var paused atomic.Bool
+	model.pausedAtomic = &paused
 
 	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}}
 	newModel, _ := model.Update(msg)
@@ -168,6 +171,9 @@ func TestMTRModel_KeyMsg_Pause(t *testing.T) {
 	if !m.paused {
 		t.Error("expected paused true after 'p' key")
 	}
+	if !paused.Load() {
+		t.Error("expected pausedAtomic true after 'p' key")
+	}
 
 	// Press again to unpause
 	newModel, _ = m.Update(msg)
@@ -175,6 +181,9 @@ func TestMTRModel_KeyMsg_Pause(t *testing.T) {
 
 	if m.paused {
 		t.Error("expected paused false after second 'p' key")
+	}
+	if paused.Load() {
+		t.Error("expected pausedAtomic false after second 'p' key")
 	}
 }
 
@@ -958,4 +967,124 @@ func TestMTR_ECMP_AsyncNonPrimaryEnrichment_DoesNotClobberPrimary(t *testing.T) 
 			t.Errorf("collapsed row for new primary IP A must not show IP B's enrichment:\n%s", view)
 		}
 	})
+}
+
+func TestMTRModel_View_CompletedOmitsFooter(t *testing.T) {
+	t.Run("quit_key_omits_footer", func(t *testing.T) {
+		model := NewMTRModel("example.com", "192.0.2.1")
+		updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+		m := updated.(*MTRModel)
+		if m.running {
+			t.Fatal("expected running=false after 'q'")
+		}
+		if m.completed {
+			t.Error("expected completed=false after 'q'")
+		}
+		view := m.View()
+		if containsString(view, "Press 'e' expand ECMP") {
+			t.Errorf("expected interactive prompt omitted after 'q', got:\n%s", view)
+		}
+	})
+
+	t.Run("quit_then_rundone_stays_incomplete", func(t *testing.T) {
+		model := NewMTRModel("example.com", "192.0.2.1")
+		updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+		updated, _ = updated.Update(RunDoneMsg{TargetIndex: 0, Err: nil})
+		m := updated.(*MTRModel)
+		if m.completed {
+			t.Error("expected completed=false when 'q' preceded RunDoneMsg{Err: nil}")
+		}
+	})
+
+	t.Run("run_done_error_omits_footer", func(t *testing.T) {
+		model := NewMTRModel("example.com", "192.0.2.1")
+		updated, _ := model.Update(RunDoneMsg{TargetIndex: 0, Err: errors.New("boom")})
+		m := updated.(*MTRModel)
+		if m.running {
+			t.Fatal("expected running=false after RunDoneMsg error")
+		}
+		if m.completed {
+			t.Error("expected completed=false after RunDoneMsg error")
+		}
+		view := m.View()
+		if containsString(view, "Press 'e' expand ECMP") {
+			t.Errorf("expected interactive prompt omitted after error, got:\n%s", view)
+		}
+	})
+
+	t.Run("run_done_clean_omits_footer", func(t *testing.T) {
+		model := NewMTRModel("example.com", "192.0.2.1")
+		var m tea.Model = model
+		m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 5 * time.Millisecond})
+		m, _ = m.Update(RunDoneMsg{TargetIndex: 0, Err: nil})
+		mtr := m.(*MTRModel)
+		if mtr.running {
+			t.Fatal("expected running=false after RunDoneMsg")
+		}
+		if !mtr.completed {
+			t.Error("expected completed=true after RunDoneMsg{Err: nil}")
+		}
+		view := mtr.View()
+		if !containsString(view, "192.0.2.1") {
+			t.Errorf("expected hop data retained in final view, got:\n%s", view)
+		}
+		if containsString(view, "Press 'e' expand ECMP") {
+			t.Errorf("expected interactive prompt omitted after clean completion, got:\n%s", view)
+		}
+	})
+}
+
+func TestMTRModel_ShortenedRoute_NoFalseRateLimitOrBadges(t *testing.T) {
+	target := net.ParseIP("192.0.2.9")
+	var m tea.Model = NewMTRModel("target.example", target.String())
+
+	// Initial 4-hop route: hop 2 times out once (no ECMP), hops 1/3/4 at 0% loss, hop 4 reaches target with MPLS and ECMP.
+	m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 1 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 2, Timeout: true})
+	m, _ = m.Update(ProbeResultMsg{TTL: 3, IP: net.ParseIP("192.0.2.3"), RTT: 3 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 4, IP: net.ParseIP("192.0.2.4"), RTT: 4 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{
+		TTL:  4,
+		IP:   target,
+		RTT:  4 * time.Millisecond,
+		MPLS: []hop.MPLSLabel{{Label: 100, Exp: 0, S: true, TTL: 64}},
+	})
+
+	// Route shortens to target at hop 2 with 25% loss (3 recv / 4 sent, single IP so no ECMP at hop 2).
+	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
+	m, _ = m.Update(CycleCompleteMsg{Cycle: 2, Reached: true})
+
+	mtr := m.(*MTRModel)
+	if mtr.stats[2].RateLimited {
+		t.Errorf("hop 2 (now target) must not be flagged RateLimited by hidden downstream hops 3-4")
+	}
+	if mtr.stats[3].RateLimited || mtr.stats[4].RateLimited {
+		t.Errorf("hidden hops 3-4 must have RateLimited=false")
+	}
+
+	view := mtr.View()
+	if containsString(view, "[RL?]") {
+		t.Errorf("expected no [RL?] marker for shortened route target, got:\n%s", view)
+	}
+	statusLine := ""
+	for _, line := range strings.Split(view, "\n") {
+		if containsString(line, "Cycles:") {
+			statusLine = line
+			break
+		}
+	}
+	if statusLine == "" {
+		t.Fatalf("expected status bar line in view:\n%s", view)
+	}
+	if containsString(statusLine, "MPLS") {
+		t.Errorf("expected no MPLS badge from hidden hop 4, got status line: %q", statusLine)
+	}
+	if containsString(statusLine, "ECMP") {
+		t.Errorf("expected no ECMP badge from hidden hop 4, got status line: %q", statusLine)
+	}
+	if !containsString(statusLine, "Hops: 2") {
+		t.Errorf("expected Hops: 2 in status bar, got: %q", statusLine)
+	}
 }

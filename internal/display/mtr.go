@@ -81,6 +81,7 @@ type MTRModel struct {
 	running         bool
 	paused          bool
 	pausedAtomic    *atomic.Bool
+	completed       bool
 	err             error
 	interval        time.Duration
 	startTime       time.Time
@@ -172,8 +173,10 @@ func (m *MTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case RunDoneMsg:
 		m.mu.Lock()
+		wasRunning := m.running
 		m.running = false
 		m.err = msg.Err
+		m.completed = wasRunning && msg.Err == nil
 		m.mu.Unlock()
 		return m, tea.Quit
 
@@ -362,29 +365,31 @@ func (m *MTRModel) View() string {
 	b.WriteString("\n")
 	b.WriteString(strings.Repeat("─", lineWidth))
 	b.WriteString("\n")
-	b.WriteString(m.renderStatusBar())
+	b.WriteString(m.renderStatusBar(orderedStats))
 
-	// Help
-	b.WriteString("\n")
-	if m.paused {
-		b.WriteString(timeoutStyle.Render("PAUSED"))
-		b.WriteString(" | ")
-	} else {
-		b.WriteString(m.spinner.View())
-		b.WriteString(" ")
-	}
+	if m.running {
+		// Help
+		b.WriteString("\n")
+		if m.paused {
+			b.WriteString(timeoutStyle.Render("PAUSED"))
+			b.WriteString(" | ")
+		} else {
+			b.WriteString(m.spinner.View())
+			b.WriteString(" ")
+		}
 
-	// Show display mode indicator
-	modeStr := ""
-	switch m.displayMode {
-	case DisplayModeHostname:
-		modeStr = "[DNS]"
-	case DisplayModeIP:
-		modeStr = "[IP]"
-	case DisplayModeBoth:
-		modeStr = "[Both]"
+		// Show display mode indicator
+		modeStr := ""
+		switch m.displayMode {
+		case DisplayModeHostname:
+			modeStr = "[DNS]"
+		case DisplayModeIP:
+			modeStr = "[IP]"
+		case DisplayModeBoth:
+			modeStr = "[Both]"
+		}
+		b.WriteString(fmt.Sprintf("%s Press 'e' expand ECMP, 'n' DNS/IP, 'p' pause, 'r' reset, 'q' quit", modeStr))
 	}
-	b.WriteString(fmt.Sprintf("%s Press 'e' expand ECMP, 'n' DNS/IP, 'p' pause, 'r' reset, 'q' quit", modeStr))
 
 	return b.String()
 }
@@ -746,17 +751,17 @@ func (m *MTRModel) renderSparkline(rtts []time.Duration) string {
 	return rttStyle.Render(b.String())
 }
 
-// renderStatusBar renders the status bar.
-func (m *MTRModel) renderStatusBar() string {
+// renderStatusBar renders the status bar for visible hops.
+func (m *MTRModel) renderStatusBar(orderedStats []*HopStats) string {
 	parts := []string{
 		fmt.Sprintf("Cycles: %d", m.cycles),
-		fmt.Sprintf("Hops: %d", len(m.getOrderedStatsLocked())),
+		fmt.Sprintf("Hops: %d", len(orderedStats)),
 	}
 
-	// Check for MPLS and ECMP
+	// Check for MPLS and ECMP on visible hops only
 	hasMPLS := false
 	hasECMP := false
-	for _, stats := range m.stats {
+	for _, stats := range orderedStats {
 		if len(stats.MPLS) > 0 {
 			hasMPLS = true
 		}
@@ -780,24 +785,34 @@ func (m *MTRModel) renderStatusBar() string {
 	return statusStyle.Render(strings.Join(parts, " │ "))
 }
 
-// updateRateLimitFlags recalculates rate-limit detection for all hops. Must be called with lock held.
+// updateRateLimitFlags recalculates rate-limit detection for visible hops. Must be called with lock held.
 func (m *MTRModel) updateRateLimitFlags() {
-	// Find the max TTL with responses
+	limit := TargetTTL(m.stats, net.ParseIP(m.targetIP))
+
+	// Find the max visible TTL with responses
 	maxTTL := 0
 	for ttl, s := range m.stats {
+		if limit > 0 && ttl > limit {
+			s.RateLimited = false
+			continue
+		}
 		if s.Recv > 0 && ttl > maxTTL {
 			maxTTL = ttl
 		}
 	}
 
 	for ttl, s := range m.stats {
+		if limit > 0 && ttl > limit {
+			s.RateLimited = false
+			continue
+		}
 		loss := s.LossPercent()
 		if loss <= 10 {
 			s.RateLimited = false
 			continue
 		}
 
-		// Calculate average downstream loss
+		// Calculate average downstream loss across visible hops only
 		var downstreamLoss float64
 		var count int
 		for t := ttl + 1; t <= maxTTL; t++ {
@@ -904,16 +919,8 @@ func (m *MTRModel) applyCycleCompleteLocked(cycle int) {
 	m.cycles = cycle - m.cycleOffset
 }
 
-// RunMTR runs the MTR TUI program using a single ordered event channel and shared pause flag.
-func RunMTR(target, targetIP string, events <-chan tea.Msg, paused *atomic.Bool) (finalView string, err error) {
-	model := NewMTRModel(target, targetIP)
-	model.pausedAtomic = paused
-	if paused != nil {
-		model.paused = paused.Load()
-	}
-
-	p := tea.NewProgram(model)
-
+// forwardEvents delivers messages from events to p until events closes or the returned stop function is called.
+func forwardEvents(p *tea.Program, events <-chan tea.Msg) func() {
 	done := make(chan struct{})
 	if events != nil {
 		go func() {
@@ -930,16 +937,32 @@ func RunMTR(target, targetIP string, events <-chan tea.Msg, paused *atomic.Bool)
 			}
 		}()
 	}
+	return func() { close(done) }
+}
+
+// RunMTR runs the MTR TUI program using a single ordered event channel and shared pause flag.
+func RunMTR(target, targetIP string, events <-chan tea.Msg, paused *atomic.Bool) (finalView string, err error) {
+	model := NewMTRModel(target, targetIP)
+	model.pausedAtomic = paused
+	if paused != nil {
+		model.paused = paused.Load()
+	}
+
+	p := tea.NewProgram(model, tea.WithAltScreen())
+	stopForward := forwardEvents(p, events)
 
 	finalModel, err := p.Run()
-	close(done)
+	stopForward()
 
 	var runErr error
 	if fm, ok := finalModel.(*MTRModel); ok {
-		finalView = fm.View()
 		fm.mu.RLock()
+		completed := fm.completed
 		runErr = fm.err
 		fm.mu.RUnlock()
+		if completed {
+			finalView = fm.View()
+		}
 	}
 	if err != nil {
 		return finalView, err
@@ -1066,7 +1089,11 @@ func (p *EnrichmentPool) worker(ip net.IP) {
 			return
 		}
 		ip = p.queue[0]
+		p.queue[0] = nil
 		p.queue = p.queue[1:]
+		if len(p.queue) == 0 {
+			p.queue = nil
+		}
 		p.mu.Unlock()
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
@@ -352,6 +353,44 @@ func TestRenderStacked_FourSources(t *testing.T) {
 	// Stacked layout uses box borders (╭ or ─)
 	if !strings.Contains(output, "╭") && !strings.Contains(output, "┌") {
 		t.Error("stacked layout should use box-drawing characters for borders")
+	}
+}
+
+func TestCompareRenderer_Stacked_WideCharsAligned(t *testing.T) {
+	names := []string{"東京", "東京通信", "Paris, FR", "Local"}
+	sources := make([]*hop.TraceResult, len(names))
+	for i, name := range names {
+		tr := createTestTraceResult("8.8.8.8", true, []testHop{
+			{ttl: 1, ip: "192.0.2.1", rtt: 5 * time.Millisecond},
+			{ttl: 2, ip: "8.8.8.8", rtt: 12 * time.Millisecond},
+		})
+		tr.Source = name
+		tr.Hops[0].Enrichment.Hostname = "東京ルータ.example"
+		sources[i] = tr
+	}
+
+	var buf bytes.Buffer
+	renderer := NewCompareRenderer(&buf, true)
+	if err := renderer.RenderAll(sources); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	wantWidth := -1
+	for i, line := range strings.Split(buf.String(), "\n") {
+		if line == "" || strings.HasPrefix(line, "Comparing traces to ") {
+			continue
+		}
+		w := lipgloss.Width(line)
+		if wantWidth == -1 {
+			wantWidth = w
+			continue
+		}
+		if w != wantWidth {
+			t.Errorf("line %d width = %d, want %d: %q", i+1, w, wantWidth, line)
+		}
+	}
+	if wantWidth == -1 {
+		t.Fatal("expected stacked box lines in output")
 	}
 }
 

@@ -32,6 +32,7 @@ type SplitMTRModel struct {
 	pausedAtomic *atomic.Bool
 	done         []bool
 	errs         []error
+	completed    bool
 }
 
 // NewSplitMTRModel creates a split-pane model with one sub-model per target.
@@ -127,22 +128,29 @@ func (m *SplitMTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case RunDoneMsg:
+		wasRunning := false
 		if msg.TargetIndex >= 0 && msg.TargetIndex < len(m.models) {
 			m.done[msg.TargetIndex] = true
 			m.errs[msg.TargetIndex] = msg.Err
 			m.models[msg.TargetIndex].mu.Lock()
+			wasRunning = m.models[msg.TargetIndex].running
 			m.models[msg.TargetIndex].running = false
 			m.models[msg.TargetIndex].err = msg.Err
 			m.models[msg.TargetIndex].mu.Unlock()
 		}
 		allDone := true
-		for _, d := range m.done {
+		allOK := true
+		for i, d := range m.done {
 			if !d {
 				allDone = false
 				break
 			}
+			if m.errs[i] != nil {
+				allOK = false
+			}
 		}
 		if allDone {
+			m.completed = wasRunning && allOK
 			return m, tea.Quit
 		}
 
@@ -198,6 +206,21 @@ func (m *SplitMTRModel) View() string {
 			b.WriteString(pane[line])
 		}
 		b.WriteString("\n")
+	}
+
+	anyRunning := false
+	for _, model := range m.models {
+		model.mu.RLock()
+		if model.running {
+			anyRunning = true
+		}
+		model.mu.RUnlock()
+		if anyRunning {
+			break
+		}
+	}
+	if !anyRunning {
+		return strings.TrimSuffix(b.String(), "\n")
 	}
 
 	// Shared help bar
@@ -265,6 +288,10 @@ func (m *SplitMTRModel) renderPane(model *MTRModel, paneWidth int) []string {
 		}
 	}
 
+	if model.err != nil {
+		lines = append(lines, FitText("Error: "+model.err.Error(), paneWidth))
+	}
+
 	// Status
 	lines = append(lines, strings.Repeat("─", paneWidth))
 	status := fmt.Sprintf("Cycles: %d | Hops: %d", model.cycles, len(orderedStats))
@@ -317,31 +344,17 @@ func RunSplitMTR(targets, targetIPs []string, events <-chan tea.Msg, paused *ato
 		}
 	}
 
-	p := tea.NewProgram(model)
-
-	done := make(chan struct{})
-	if events != nil {
-		go func() {
-			for {
-				select {
-				case msg, ok := <-events:
-					if !ok {
-						return
-					}
-					p.Send(msg)
-				case <-done:
-					return
-				}
-			}
-		}()
-	}
+	p := tea.NewProgram(model, tea.WithAltScreen())
+	stopForward := forwardEvents(p, events)
 
 	finalModel, err := p.Run()
-	close(done)
+	stopForward()
 
 	var runErr error
 	if fm, ok := finalModel.(*SplitMTRModel); ok {
-		finalView = fm.View()
+		if fm.completed {
+			finalView = fm.View()
+		}
 		runErr = errors.Join(fm.errs...)
 	}
 	if err != nil {
