@@ -135,7 +135,12 @@ sudo gtrace -6 google.com --compare --from Paris
 | `--packets` | Probes per hop | 3 |
 | `--timeout` | Per-hop timeout | 500ms |
 | `--simple` | Simple output (no TUI) | false |
+| `--no-color` | Disable ANSI colors (applies to MTR TUI, `--compare`, and `--graph`) | false |
 | `--graph` | Render path graph after trace (no TUI) | false |
+| `-D, --decode` | Decode transport headers from ICMP error bodies | false |
+| `--dry-run` | Validate args without running trace | false |
+
+Deprecated flags kept runnable with warnings: `--view` (compare mode automatically picks unified table vs stacked boxes), `-v, --verbose` (no effect), `--download-db`, and `--db-status` (local MaxMind GeoIP lookup is not implemented).
 
 ### Detection & Discovery
 
@@ -152,8 +157,18 @@ sudo gtrace -6 google.com --compare --from Paris
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--interval` | Time between cycles | 1s |
+| `--interval` | Interval between cycles (MTR default 1s, monitor default 10s) | 1s |
 | `--cycles` | Number of cycles (0=infinite); exits after N cycles and prints the final table (rejected with `--simple`, `--monitor`, `--graph`, `--compare`, `--from`, or `-o`) | 0 |
+
+### Monitoring Mode
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--monitor` | Continuous monitoring mode (single local target only) | false |
+| `--alert-latency` | Alert on latency threshold crossing (e.g., `100ms`), including cycle 1 | "" |
+| `--alert-loss` | Alert on packet loss threshold crossing (e.g., `5%`), including cycle 1 | "" |
+
+Monitor mode uses `--interval` with a default of `10s` when omitted, and fires threshold alerts once per crossing until recovery.
 
 **Keyboard shortcuts in MTR mode (single-target and split-pane):**
 - `p` - Pause/Resume probing (shows `PAUSED`)
@@ -181,16 +196,28 @@ Use `gtrace probes` to discover probes; `--tag` uses case-insensitive substring 
 
 | Flag | Description |
 |------|-------------|
-| `-o, --output` | Export to file (format auto-detected from extension) |
-| `--format` | Explicit format: json, csv, text (or txt) |
+| `-o, --output` | Export to file (format auto-detected from extension); supported in single, `--from`, `--graph`, and `--compare` modes, exporting all probe traces |
+| `--format` | Explicit format: `json`, `csv`, `text` (or `txt`), validated upfront before tracing or touching an existing `-o` file |
 
 ### Enrichment
 
 | Flag | Description |
 |------|-------------|
-| `--offline` | Use only local GeoIP databases |
-| `--db-status` | Show GeoIP database status |
-| `--download-db` | Instructions to download GeoIP databases |
+| `--offline` | Disable network enrichment lookups (ASN, GeoIP, rDNS) while keeping local IX prefix lookup with zero network traffic |
+| `--db-status` | Deprecated: local MaxMind GeoIP lookup is not implemented; `--offline` keeps local IX lookup only |
+| `--download-db` | Deprecated: local MaxMind GeoIP lookup is not implemented; online enrichment is used by default |
+
+### Subcommands
+
+| Command | Description |
+|---------|-------------|
+| `gtrace mtu <target>` | Per-hop Path MTU Discovery (`--protocol icmp\|udp`, `-4`/`-6`, `--max-hops`, `--timeout`, `-o`, `--offline`, `--no-color`) |
+| `gtrace probes [keyword]` | Discover GlobalPing probes (`--country`, `--city`, `--asn`, `--network`, `--tag`, `--limit`, `--api-key`, `--json`) |
+| `gtrace ping <target>` | Distributed ICMP/TCP ping via GlobalPing (`--from`, `--protocol`, `--port`, `--packets`, `-4`/`-6`, `--api-key`, `--json`) |
+| `gtrace dns <domain>` | Distributed DNS lookup via GlobalPing (`--from`, `--type`, `--resolver`, `--port`, `--protocol`, `--trace`, `-4`/`-6`, `--api-key`, `--json`) |
+| `gtrace info <ip-or-hostname>` | Look up ASN, prefix, country, and rDNS (`-4`/`-6`, `--json`) |
+| `gtrace mcp` | Start MCP server over stdio (`--api-key` or `GLOBALPING_API_KEY`) |
+| `gtrace upgrade` | Upgrade gtrace to the latest release (`--force`) |
 
 ### Self-Update
 
@@ -251,7 +278,8 @@ NAT devices are identified by TTL anomalies in ICMP responses:
 ### Path MTU Discovery
 
 ```bash
-sudo gtrace mtu 8.8.8.8              # dedicated subcommand
+sudo gtrace mtu 8.8.8.8              # dedicated subcommand (accepts -4 / -6)
+sudo gtrace mtu -6 google.com        # force IPv6 (mutually exclusive with -4)
 sudo gtrace 8.8.8.8 --simple --mtu   # or as a flag on a normal trace
 ```
 
@@ -285,7 +313,7 @@ The TUI shows the same as a compact `[MTU:1400!]` marker.
 sudo gtrace -6 google.com --simple
 
 # Compare IPv6 paths from different locations
-sudo gtrace -6 cloudflare.com --compare --from "Frankfurt,Singapore"
+sudo gtrace -6 cloudflare.com --compare --from "Frankfurt;Singapore"
 ```
 
 ### Export to JSON
@@ -315,6 +343,10 @@ JSON includes full hop data with ASN, geolocation, timing, and detection results
 
 `pathMtu` and `mtuBlackhole` appear when MTU discovery ran (`--mtu`).
 
+- **Multi-trace JSON:** exporting more than one trace (for example, `--compare -o compare.json` or multi-location `--from`) wraps them as `{"traces": [...]}` with each trace's `source`, `target`, and `protocol`. Single-trace JSON keeps the top-level object shape above.
+- **CSV (12 columns):** `ttl`, `ip`, `hostname`, `asn`, `as_org`, `country`, `city`, `avg_rtt_ms`, `loss_percent`, `mtu`, `mtu_blackhole`, `source`. Multi-trace exports write a single header row followed by every trace's rows.
+- **Text:** includes `[MTU:N]` or `[MTU:N blackhole]` on hops with discovered MTU, `Path MTU: N` in the summary when available, and one section per source for multi-trace exports.
+
 ### Compare Local vs Remote
 
 ```bash
@@ -325,7 +357,7 @@ sudo gtrace 8.8.8.8 --compare --from Paris
 sudo gtrace 8.8.8.8 --compare --from "Paris;Tokyo"
 ```
 
-Each remote location produces its own side-by-side comparison against the local trace, separated by `===`. Column headers show the actual probe location (e.g. "Paris, FR, OVH SAS").
+For up to 3 sources, `--compare` renders a unified multi-column table (`Hop │ Local │ Paris, FR, OVH SAS │ ...`). For 4 or more sources, it renders each source in its own stacked bordered box. Column headers show the actual probe location (e.g., `"Paris, FR, OVH SAS"`). Use `-o` to export all compared traces.
 
 ## MCP Server (AI Integration)
 
@@ -419,7 +451,6 @@ gtrace/
 - Go 1.24+ (to build from source)
 - macOS 13 or later (for precompiled macOS binaries)
 - Root/sudo privileges for raw socket access
-- Optional: MaxMind GeoIP databases for offline geolocation
 
 ## License
 

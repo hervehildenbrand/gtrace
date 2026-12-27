@@ -513,3 +513,256 @@ func TestHopStats_TiedIPs_Stable(t *testing.T) {
 		}
 	}
 }
+
+type lossSetup struct {
+	sent int
+	recv int
+}
+
+func makeRateLimitStats(setup map[int]lossSetup) map[int]*HopStats {
+	stats := make(map[int]*HopStats)
+	for ttl, ls := range setup {
+		s := NewHopStats(ttl)
+		s.Sent = ls.sent
+		s.Recv = ls.recv
+		stats[ttl] = s
+	}
+	return stats
+}
+
+func TestDetectRateLimiting_HopWithHighLossLowDownstream(t *testing.T) {
+	// Hop 3 has 50% loss, but hops 4-6 have ~0% loss → rate-limited
+	stats := makeRateLimitStats(map[int]lossSetup{
+		1: {sent: 20, recv: 20},
+		2: {sent: 20, recv: 20},
+		3: {sent: 20, recv: 10}, // 50% loss
+		4: {sent: 20, recv: 20},
+		5: {sent: 20, recv: 20},
+		6: {sent: 20, recv: 20},
+	})
+
+	result := DetectRateLimiting(stats, 0)
+
+	if !result[3] {
+		t.Errorf("expected hop 3 to be marked as rate-limited")
+	}
+	if result[1] || result[2] || result[4] || result[5] || result[6] {
+		t.Errorf("expected only hop 3 to be rate-limited, got %v", result)
+	}
+}
+
+func TestDetectRateLimiting_RealLoss(t *testing.T) {
+	// Hop 3 has 50% loss AND downstream hops also have high loss → real loss
+	stats := makeRateLimitStats(map[int]lossSetup{
+		1: {sent: 20, recv: 20},
+		2: {sent: 20, recv: 20},
+		3: {sent: 20, recv: 10}, // 50% loss
+		4: {sent: 20, recv: 12}, // 40% loss
+		5: {sent: 20, recv: 11}, // 45% loss
+		6: {sent: 20, recv: 10}, // 50% loss
+	})
+
+	result := DetectRateLimiting(stats, 0)
+
+	if result[3] {
+		t.Errorf("hop 3 should NOT be rate-limited when downstream also has high loss")
+	}
+}
+
+func TestDetectRateLimiting_LowLossNotFlagged(t *testing.T) {
+	// All hops below 10% loss → nothing should be flagged
+	stats := makeRateLimitStats(map[int]lossSetup{
+		1: {sent: 20, recv: 19},
+		2: {sent: 20, recv: 20},
+		3: {sent: 20, recv: 19},
+	})
+
+	result := DetectRateLimiting(stats, 0)
+
+	for ttl, rl := range result {
+		if rl {
+			t.Errorf("hop %d should not be rate-limited with low loss", ttl)
+		}
+	}
+}
+
+func TestDetectRateLimiting_LastHopHighLoss(t *testing.T) {
+	// Last hop has high loss — no downstream to compare, should NOT flag
+	stats := makeRateLimitStats(map[int]lossSetup{
+		1: {sent: 20, recv: 20},
+		2: {sent: 20, recv: 20},
+		3: {sent: 20, recv: 10}, // 50% loss, but it's the last hop
+	})
+
+	result := DetectRateLimiting(stats, 0)
+
+	if result[3] {
+		t.Errorf("last hop should not be flagged as rate-limited (no downstream data)")
+	}
+}
+
+func TestDetectRateLimiting_AllTimeout(t *testing.T) {
+	// All hops timeout → nothing to flag
+	stats := makeRateLimitStats(map[int]lossSetup{
+		1: {sent: 20, recv: 0},
+		2: {sent: 20, recv: 0},
+		3: {sent: 20, recv: 0},
+	})
+
+	result := DetectRateLimiting(stats, 0)
+
+	if len(result) != 0 {
+		t.Errorf("all-timeout should produce empty result, got %v", result)
+	}
+}
+
+func TestDetectRateLimiting_SingleHop(t *testing.T) {
+	stats := makeRateLimitStats(map[int]lossSetup{
+		1: {sent: 20, recv: 10},
+	})
+
+	result := DetectRateLimiting(stats, 0)
+
+	if result[1] {
+		t.Errorf("single hop should not be rate-limited")
+	}
+}
+
+func TestDetectRateLimiting_MultipleRateLimitedHops(t *testing.T) {
+	// Hops 2 and 4 both rate-limit, downstream is clean
+	stats := makeRateLimitStats(map[int]lossSetup{
+		1: {sent: 20, recv: 20},
+		2: {sent: 20, recv: 10}, // 50% loss
+		3: {sent: 20, recv: 20},
+		4: {sent: 20, recv: 8},  // 60% loss
+		5: {sent: 20, recv: 20},
+		6: {sent: 20, recv: 20},
+	})
+
+	result := DetectRateLimiting(stats, 0)
+
+	if !result[2] {
+		t.Errorf("hop 2 should be rate-limited")
+	}
+	if !result[4] {
+		t.Errorf("hop 4 should be rate-limited")
+	}
+}
+
+func TestUpdateRateLimitFlags_RespectsMaxTTL(t *testing.T) {
+	stats := makeRateLimitStats(map[int]lossSetup{
+		1: {sent: 20, recv: 20},
+		2: {sent: 20, recv: 10}, // 50% loss at visible maxTTL=2
+		3: {sent: 20, recv: 10}, // hidden hop with stale RateLimited=true
+		4: {sent: 20, recv: 20}, // hidden clean downstream hop
+	})
+	stats[2].RateLimited = true
+	stats[3].RateLimited = true
+
+	UpdateRateLimitFlags(stats, 2)
+
+	if stats[1].RateLimited {
+		t.Errorf("hop 1 should not be rate-limited")
+	}
+	if stats[2].RateLimited {
+		t.Errorf("hop 2 at maxTTL must not be flagged using hidden downstream hops")
+	}
+	if stats[3].RateLimited || stats[4].RateLimited {
+		t.Errorf("hidden hops beyond maxTTL must have RateLimited=false")
+	}
+
+	// With maxTTL <= 0, all hops are inspected so hops 2 and 3 become rate-limited.
+	UpdateRateLimitFlags(stats, 0)
+	if !stats[2].RateLimited || !stats[3].RateLimited {
+		t.Errorf("expected hops 2 and 3 rate-limited when maxTTL=0, got hop2=%v hop3=%v", stats[2].RateLimited, stats[3].RateLimited)
+	}
+}
+
+func TestClassifyECMP_PerFlow(t *testing.T) {
+	flowPaths := map[int]map[string]int{
+		1: {"192.0.2.1": 3},
+		2: {"192.0.2.2": 3},
+		3: {"192.0.2.3": 3},
+	}
+
+	got := ClassifyECMP(flowPaths)
+	if got != "per_flow" {
+		t.Errorf("expected per_flow, got %q", got)
+	}
+}
+
+func TestClassifyECMP_PerPacket(t *testing.T) {
+	flowPaths := map[int]map[string]int{
+		1: {"192.0.2.1": 2, "192.0.2.2": 1},
+		2: {"192.0.2.2": 3},
+	}
+
+	got := ClassifyECMP(flowPaths)
+	if got != "per_packet" {
+		t.Errorf("expected per_packet, got %q", got)
+	}
+}
+
+func TestClassifyECMP_SingleFlow(t *testing.T) {
+	flowPaths := map[int]map[string]int{
+		1: {"192.0.2.1": 3},
+	}
+
+	got := ClassifyECMP(flowPaths)
+	if got != "" {
+		t.Errorf("expected empty string, got %q", got)
+	}
+}
+
+func TestClassifyECMP_Empty(t *testing.T) {
+	got := ClassifyECMP(nil)
+	if got != "" {
+		t.Errorf("expected empty string, got %q", got)
+	}
+}
+
+func TestClassifyECMP_AllSameIP(t *testing.T) {
+	flowPaths := map[int]map[string]int{
+		1: {"192.0.2.1": 3},
+		2: {"192.0.2.1": 3},
+		3: {"192.0.2.1": 3},
+	}
+
+	got := ClassifyECMP(flowPaths)
+	if got != "" {
+		t.Errorf("expected empty string (no ECMP), got %q", got)
+	}
+}
+
+func TestUpdateECMPClassification(t *testing.T) {
+	stats := map[int]*HopStats{
+		1: NewHopStats(1),
+		2: NewHopStats(2),
+		3: NewHopStats(3),
+	}
+	// Hop 1: per_flow
+	stats[1].AddProbe(net.ParseIP("192.0.2.1"), time.Millisecond)
+	stats[1].AddProbe(net.ParseIP("192.0.2.2"), time.Millisecond)
+	stats[1].FlowPaths[1] = map[string]int{"192.0.2.1": 3}
+	stats[1].FlowPaths[2] = map[string]int{"192.0.2.2": 3}
+
+	// Hop 2: per_packet
+	stats[2].AddProbe(net.ParseIP("192.0.2.1"), time.Millisecond)
+	stats[2].AddProbe(net.ParseIP("192.0.2.2"), time.Millisecond)
+	stats[2].FlowPaths[1] = map[string]int{"192.0.2.1": 2, "192.0.2.2": 1}
+
+	// Hop 3: single IP (no ECMP)
+	stats[3].AddProbe(net.ParseIP("192.0.2.1"), time.Millisecond)
+
+	UpdateECMPClassification(stats)
+
+	if stats[1].ECMPClassified != "per_flow" {
+		t.Errorf("hop 1 ECMPClassified = %q, want per_flow", stats[1].ECMPClassified)
+	}
+	if stats[2].ECMPClassified != "per_packet" {
+		t.Errorf("hop 2 ECMPClassified = %q, want per_packet", stats[2].ECMPClassified)
+	}
+	if stats[3].ECMPClassified != "" {
+		t.Errorf("hop 3 ECMPClassified = %q, want empty", stats[3].ECMPClassified)
+	}
+}

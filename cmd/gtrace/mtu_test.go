@@ -73,3 +73,59 @@ func TestMTUCommand_ValidatesTraceConfigInDryRun(t *testing.T) {
 		})
 	}
 }
+
+func TestMTUCmd_IPVersionFlags(t *testing.T) {
+	t.Run("ipv4", func(t *testing.T) {
+		cmd := NewMTUCmd()
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cmd.SetArgs([]string{"-4", "8.8.8.8", "--dry-run"})
+
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		ipv4, err := cmd.Flags().GetBool("ipv4")
+		if err != nil {
+			t.Fatalf("GetBool(ipv4) failed: %v", err)
+		}
+		if !ipv4 {
+			t.Error("expected ipv4 flag to be true")
+		}
+	})
+
+	t.Run("ipv6", func(t *testing.T) {
+		cmd := NewMTUCmd()
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cmd.SetArgs([]string{"-6", "google.com", "--dry-run"})
+
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		ipv6, err := cmd.Flags().GetBool("ipv6")
+		if err != nil {
+			t.Fatalf("GetBool(ipv6) failed: %v", err)
+		}
+		if !ipv6 {
+			t.Error("expected ipv6 flag to be true")
+		}
+	})
+
+	t.Run("mutually exclusive", func(t *testing.T) {
+		cmd := NewMTUCmd()
+		buf := new(bytes.Buffer)
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		cmd.SetArgs([]string{"-4", "-6", "8.8.8.8", "--dry-run"})
+
+		err := cmd.Execute()
+		if err == nil {
+			t.Fatal("expected error when both -4 and -6 are specified, got nil")
+		}
+		if !strings.Contains(err.Error(), "mutually exclusive") {
+			t.Errorf("error = %v, want substring %q", err, "mutually exclusive")
+		}
+	})
+}

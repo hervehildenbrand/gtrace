@@ -3,8 +3,13 @@ package export
 import (
 	"bytes"
 	"encoding/csv"
+	"net"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
 func TestCSVExporter_Export_ProducesValidCSV(t *testing.T) {
@@ -29,21 +34,45 @@ func TestCSVExporter_Export_ProducesValidCSV(t *testing.T) {
 	}
 }
 
-func TestCSVExporter_Export_IncludesHeader(t *testing.T) {
+func TestCSV_Columns(t *testing.T) {
 	tr := createTestTrace()
-	exporter := NewCSVExporter()
+	tr.Source = "Local"
+	h := hop.NewHop(3)
+	h.AddProbe(net.ParseIP("203.0.113.9"), 7*time.Millisecond)
+	h.MTU = 1400
+	h.MTUBlackhole = true
+	tr.AddHop(h)
 
 	var buf bytes.Buffer
-	_ = exporter.Export(&buf, tr)
+	if err := NewCSVExporter().Export(&buf, tr); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
-	lines := strings.Split(buf.String(), "\n")
-	header := lines[0]
+	records, err := csv.NewReader(strings.NewReader(buf.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("invalid CSV: %v", err)
+	}
 
-	expectedColumns := []string{"ttl", "ip", "hostname", "asn", "as_org", "country", "city", "avg_rtt_ms", "loss_percent"}
-	for _, col := range expectedColumns {
-		if !strings.Contains(header, col) {
-			t.Errorf("expected header to contain %q", col)
-		}
+	wantHeader := []string{
+		"ttl", "ip", "hostname", "asn", "as_org",
+		"country", "city", "avg_rtt_ms", "loss_percent",
+		"mtu", "mtu_blackhole", "source",
+	}
+	if !reflect.DeepEqual(records[0], wantHeader) {
+		t.Fatalf("header = %v, want %v", records[0], wantHeader)
+	}
+
+	// Hop 1 has no MTU discovered
+	if len(records[1]) != 12 {
+		t.Fatalf("row 1 length = %d, want 12: %v", len(records[1]), records[1])
+	}
+	if records[1][9] != "" || records[1][10] != "false" || records[1][11] != "Local" {
+		t.Errorf("row 1 mtu/blackhole/source = %v, want [\"\" false Local]", records[1][9:])
+	}
+
+	// Hop 3 has MTU 1400 blackhole
+	if records[3][9] != "1400" || records[3][10] != "true" || records[3][11] != "Local" {
+		t.Errorf("row 3 mtu/blackhole/source = %v, want [1400 true Local]", records[3][9:])
 	}
 }
 
@@ -64,6 +93,9 @@ func TestCSVExporter_Export_IncludesHopData(t *testing.T) {
 
 	// Check first data row (hop 1)
 	row1 := records[1]
+	if len(row1) != 12 {
+		t.Fatalf("expected 12 columns, got %d: %v", len(row1), row1)
+	}
 	if row1[0] != "1" {
 		t.Errorf("expected TTL 1, got %q", row1[0])
 	}

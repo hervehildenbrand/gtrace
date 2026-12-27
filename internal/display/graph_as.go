@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
@@ -28,7 +29,7 @@ func asPath(tr *hop.TraceResult) []asBlock {
 			continue
 		}
 		asn := h.Enrichment.ASN
-		private := asn == 0 && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast())
+		private := asn == 0 && enrich.IsPrivateIP(ip)
 		if n := len(blocks); n > 0 && blocks[n-1].asn == asn && blocks[n-1].private == private {
 			blocks[n-1].count++
 			if blocks[n-1].org == "" {

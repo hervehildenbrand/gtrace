@@ -10,7 +10,9 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
+	"github.com/muesli/termenv"
 )
 
 func TestNewMTRModel(t *testing.T) {
@@ -1086,5 +1088,61 @@ func TestMTRModel_ShortenedRoute_NoFalseRateLimitOrBadges(t *testing.T) {
 	}
 	if !containsString(statusLine, "Hops: 2") {
 		t.Errorf("expected Hops: 2 in status bar, got: %q", statusLine)
+	}
+}
+
+func TestNoColor_AppliesToMTR(t *testing.T) {
+	orig := lipgloss.ColorProfile()
+	t.Cleanup(func() { lipgloss.SetColorProfile(orig) })
+	lipgloss.SetColorProfile(termenv.TrueColor)
+
+	populate := func(m *MTRModel) {
+		var model tea.Model = m
+		model, _ = model.Update(ProbeResultMsg{
+			TTL:          1,
+			IP:           net.ParseIP("192.0.2.1"),
+			RTT:          5 * time.Millisecond,
+			MPLS:         []hop.MPLSLabel{{Label: 100, Exp: 0, S: true, TTL: 64}},
+			MTU:          1400,
+			MTUBlackhole: true,
+			NAT:          true,
+			Enrichment:   hop.Enrichment{ASN: 64500, Hostname: "gw.example"},
+		})
+		model, _ = model.Update(ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("192.0.2.2"),
+			RTT:        7 * time.Millisecond,
+			Enrichment: hop.Enrichment{ASN: 64501, Hostname: "gw2.example"},
+		})
+		model, _ = model.Update(ProbeResultMsg{TTL: 2, Timeout: true})
+		model, _ = model.Update(CycleCompleteMsg{Cycle: 1, Reached: false})
+		m.mu.Lock()
+		m.showECMP = true
+		m.mu.Unlock()
+	}
+
+	m := NewMTRModel("target.example", "192.0.2.10")
+	populate(m)
+
+	sm := NewSplitMTRModel([]string{"a.example", "b.example"}, []string{"192.0.2.10", "198.51.100.10"})
+	populate(sm.models[0])
+	populate(sm.models[1])
+
+	if !strings.Contains(m.View(), "\x1b[") {
+		t.Fatal("expected ANSI sequences in MTR view when TrueColor profile is forced")
+	}
+
+	DisableColors()
+
+	if view := m.View(); strings.Contains(view, "\x1b[") {
+		t.Errorf("expected no ANSI escape sequences in running MTR view after DisableColors, got:\n%q", view)
+	}
+	if view := sm.View(); strings.Contains(view, "\x1b[") {
+		t.Errorf("expected no ANSI escape sequences in running SplitMTR view after DisableColors, got:\n%q", view)
+	}
+
+	m.Update(RunDoneMsg{TargetIndex: 0, Err: nil})
+	if view := m.View(); strings.Contains(view, "\x1b[") {
+		t.Errorf("expected no ANSI escape sequences in completed MTR view after DisableColors, got:\n%q", view)
 	}
 }

@@ -347,8 +347,8 @@ func (h *handlers) handleMTR(ctx context.Context, req mcp.CallToolRequest) (*mcp
 	}
 
 	// Post-process: rate-limit detection and ECMP classification
-	updateMCPRateLimitFlags(stats)
-	updateMCPECMPClassification(stats)
+	display.UpdateRateLimitFlags(stats, 0)
+	display.UpdateECMPClassification(stats)
 
 	// Enrich unique hop IPs concurrently using the shared enricher with a bounded timeout.
 	enrichCtx, enrichCancel := context.WithTimeout(ctx, h.getEnrichTimeout())
@@ -722,80 +722,4 @@ func getAddressFamily(req mcp.CallToolRequest) trace.AddressFamily {
 		return trace.AddressFamilyIPv6
 	}
 	return trace.AddressFamilyAuto
-}
-
-// updateMCPRateLimitFlags detects ICMP rate-limiting in MTR stats.
-// A hop is rate-limited if its loss is >10% but downstream hops have
-// significantly lower loss (difference >15%).
-func updateMCPRateLimitFlags(stats map[int]*display.HopStats) {
-	maxTTL := 0
-	for ttl, s := range stats {
-		if s.Recv > 0 && ttl > maxTTL {
-			maxTTL = ttl
-		}
-	}
-
-	for ttl, s := range stats {
-		loss := s.LossPercent()
-		if loss <= 10 {
-			s.RateLimited = false
-			continue
-		}
-
-		var downstreamLoss float64
-		var count int
-		for t := ttl + 1; t <= maxTTL; t++ {
-			ds, ok := stats[t]
-			if !ok || ds.Recv == 0 {
-				continue
-			}
-			downstreamLoss += ds.LossPercent()
-			count++
-		}
-
-		if count == 0 {
-			s.RateLimited = false
-			continue
-		}
-
-		avgDownstream := downstreamLoss / float64(count)
-		s.RateLimited = (loss - avgDownstream) > 15
-	}
-}
-
-// updateMCPECMPClassification classifies ECMP type for all hops.
-func updateMCPECMPClassification(stats map[int]*display.HopStats) {
-	for _, s := range stats {
-		if s.HasECMP() && len(s.FlowPaths) > 0 {
-			s.ECMPClassified = classifyMCPECMP(s.FlowPaths)
-		}
-	}
-}
-
-// classifyMCPECMP determines if ECMP is per-flow or per-packet.
-func classifyMCPECMP(flowPaths map[int]map[string]int) string {
-	if len(flowPaths) == 0 {
-		return ""
-	}
-
-	// If any single flow hits multiple IPs, it's per-packet
-	for _, ipCounts := range flowPaths {
-		if len(ipCounts) > 1 {
-			return "per_packet"
-		}
-	}
-
-	// If different flows hit different IPs, it's per-flow
-	allIPs := make(map[string]bool)
-	for _, ipCounts := range flowPaths {
-		for ip := range ipCounts {
-			allIPs[ip] = true
-		}
-	}
-
-	if len(allIPs) > 1 && len(flowPaths) > 1 {
-		return "per_flow"
-	}
-
-	return ""
 }

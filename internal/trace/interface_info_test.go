@@ -129,6 +129,26 @@ func TestConvertExtensions_InterfaceInfo(t *testing.T) {
 			t.Errorf("expected nil InterfaceInfo when name and addr are absent, got %+v", ifInfo)
 		}
 	})
+
+	t.Run("sanitizes control characters in name", func(t *testing.T) {
+		ext := &icmp.InterfaceInfo{
+			Type:      (0 << 6) | attrIfIndex | attrName,
+			Interface: &net.Interface{Index: 5, Name: "eth0\x1b[31m"},
+		}
+		_, ifInfo := convertExtensions([]icmp.Extension{ext})
+		if ifInfo == nil || ifInfo.Name != "eth0[31m" {
+			t.Fatalf("expected sanitized name %q, got %+v", "eth0[31m", ifInfo)
+		}
+
+		controlOnly := &icmp.InterfaceInfo{
+			Type:      (0 << 6) | attrIfIndex | attrName,
+			Interface: &net.Interface{Index: 6, Name: "\x00\x07"},
+		}
+		_, ifInfo = convertExtensions([]icmp.Extension{controlOnly})
+		if ifInfo != nil {
+			t.Errorf("expected nil InterfaceInfo when name is only control chars, got %+v", ifInfo)
+		}
+	})
 }
 
 func TestInterfaceInfo_Struct(t *testing.T) {

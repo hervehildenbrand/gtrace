@@ -194,9 +194,9 @@ func TestOrderNodes_TopologicalDepthOrder(t *testing.T) {
 func TestOrderNodes_CrossSourceCycle_Terminates(t *testing.T) {
 	// Source A visits X then Y; source B visits Y then X: X->Y and Y->X.
 	a := testTrace("A", "t", "9.9.9.9", false,
-		[]string{"10.0.0.1"}, []string{"10.0.0.2"})
+		[]string{"203.0.113.1"}, []string{"203.0.113.2"})
 	b := testTrace("B", "t", "9.9.9.9", false,
-		[]string{"10.0.0.2"}, []string{"10.0.0.1"})
+		[]string{"203.0.113.2"}, []string{"203.0.113.1"})
 	g := buildGraph([]*hop.TraceResult{a, b})
 
 	order := orderNodes(g)
@@ -292,9 +292,9 @@ func TestGraphRenderer_TwoSources_ConvergenceMarked(t *testing.T) {
 
 func TestGraphRenderer_ConvergeThenDiverge_ReSplitsLanes(t *testing.T) {
 	a := testTrace("A", "t", "9.9.9.9", false,
-		[]string{"10.0.0.9"}, []string{"2.2.2.1"})
+		[]string{"203.0.113.9"}, []string{"2.2.2.1"})
 	b := testTrace("B", "t", "9.9.9.9", false,
-		[]string{"10.0.0.9"}, []string{"3.3.3.1"})
+		[]string{"203.0.113.9"}, []string{"3.3.3.1"})
 	buf := new(bytes.Buffer)
 	r := NewGraphRenderer(buf, true)
 
@@ -303,7 +303,7 @@ func TestGraphRenderer_ConvergeThenDiverge_ReSplitsLanes(t *testing.T) {
 	}
 	out := buf.String()
 
-	if !strings.Contains(out, "◉   1  10.0.0.9") {
+	if !strings.Contains(out, "◉   1  203.0.113.9") {
 		t.Errorf("expected convergence at shared first hop:\n%s", out)
 	}
 	if !strings.Contains(out, "├─╮") {
@@ -559,5 +559,168 @@ func TestBuildGraph_ProbeRTTList_IncludesStars(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("expected %v, got %v", want, got)
 		}
+	}
+}
+
+func TestGraph_PrivateHopsNotMerged(t *testing.T) {
+	a := testTrace("Paris", "t", "203.0.113.50", true,
+		[]string{"192.168.1.1"}, []string{"100.64.0.1"}, []string{"169.254.1.1"}, []string{"203.0.113.50"})
+	b := testTrace("Tokyo", "t", "203.0.113.50", true,
+		[]string{"192.168.1.1"}, []string{"100.64.0.1"}, []string{"169.254.1.1"}, []string{"203.0.113.50"})
+
+	g := buildGraph([]*hop.TraceResult{a, b})
+
+	for _, ip := range []string{"192.168.1.1", "100.64.0.1", "169.254.1.1"} {
+		count := 0
+		for _, n := range g.nodes {
+			if n.label == ip {
+				count++
+				if len(n.sources) != 1 {
+					t.Errorf("private/CGNAT/link-local node %s (%s) merged across sources: %v", n.key, ip, n.sources)
+				}
+			}
+		}
+		if count != 2 {
+			t.Errorf("expected 2 distinct nodes for %s, got %d", ip, count)
+		}
+	}
+
+	shared := g.nodes["203.0.113.50"]
+	if shared == nil || !shared.sources[0] || !shared.sources[1] {
+		t.Fatalf("expected shared public node 203.0.113.50 across both sources, got %+v", shared)
+	}
+
+	buf := new(bytes.Buffer)
+	if err := NewGraphRenderer(buf, true).Render([]*hop.TraceResult{a, b}); err != nil {
+		t.Fatalf("unexpected render error: %v", err)
+	}
+	out := buf.String()
+	for _, ip := range []string{"192.168.1.1", "100.64.0.1", "169.254.1.1"} {
+		if strings.Contains(out, "◉") {
+			for _, line := range strings.Split(out, "\n") {
+				if strings.Contains(line, ip) && strings.Contains(line, "◉") {
+					t.Errorf("private hop %s must not render convergence marker:\n%s", ip, line)
+				}
+			}
+		}
+	}
+	if !strings.Contains(out, "◎   4  203.0.113.50") {
+		t.Errorf("expected shared public target row in output:\n%s", out)
+	}
+
+	// Single-source trace keeps private keys unprefixed.
+	single := buildGraph([]*hop.TraceResult{a})
+	if single.nodes["192.168.1.1"] == nil {
+		t.Error("expected single-source private hop key 192.168.1.1 to remain unprefixed")
+	}
+}
+
+func TestGraph_SiblingKeepsOwnIdentity(t *testing.T) {
+	t.Run("single source ECMP sibling has no primary enrichment", func(t *testing.T) {
+		tr := hop.NewTraceResult("t", "8.8.8.8")
+		h := hop.NewHop(1)
+		h.AddProbe(net.ParseIP("8.8.8.8"), 10*time.Millisecond)
+		h.AddProbe(net.ParseIP("72.14.237.93"), 12*time.Millisecond)
+		h.Enrichment = hop.Enrichment{Hostname: "dns.google", ASN: 15169, ASOrg: "Google LLC"}
+		tr.AddHop(h)
+		tr.ReachedTarget = true
+
+		g := buildGraph([]*hop.TraceResult{tr})
+
+		if got := g.nodes["8.8.8.8"].enrich.Hostname; got != "dns.google" {
+			t.Errorf("primary hostname = %q, want dns.google", got)
+		}
+		sibling := g.nodes["72.14.237.93"]
+		if sibling == nil {
+			t.Fatal("missing sibling node 72.14.237.93")
+		}
+		if sibling.enrich.Hostname != "" || sibling.enrich.ASN != 0 || sibling.enrich.ASOrg != "" {
+			t.Errorf("sibling leaked primary enrichment: %+v", sibling.enrich)
+		}
+
+		buf := new(bytes.Buffer)
+		if err := NewGraphRenderer(buf, true).Render([]*hop.TraceResult{tr}); err != nil {
+			t.Fatalf("unexpected render error: %v", err)
+		}
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(line, "72.14.237.93") && (strings.Contains(line, "dns.google") || strings.Contains(line, "AS15169")) {
+				t.Errorf("sibling line leaked primary identity: %q", line)
+			}
+		}
+	})
+
+	t.Run("sibling picks up own enrichment from another source", func(t *testing.T) {
+		a := hop.NewTraceResult("A", "8.8.8.8")
+		ha := hop.NewHop(1)
+		ha.AddProbe(net.ParseIP("8.8.8.8"), 10*time.Millisecond)
+		ha.AddProbe(net.ParseIP("72.14.237.93"), 12*time.Millisecond)
+		ha.Enrichment = hop.Enrichment{Hostname: "dns.google", ASN: 15169, ASOrg: "Google LLC"}
+		a.AddHop(ha)
+
+		b := hop.NewTraceResult("B", "8.8.8.8")
+		hb := hop.NewHop(1)
+		hb.AddProbe(net.ParseIP("72.14.237.93"), 11*time.Millisecond)
+		hb.Enrichment = hop.Enrichment{Hostname: "sibling.example", ASN: 15169, ASOrg: "Google LLC"}
+		b.AddHop(hb)
+
+		g := buildGraph([]*hop.TraceResult{a, b})
+
+		if got := g.nodes["72.14.237.93"].enrich.Hostname; got != "sibling.example" {
+			t.Errorf("sibling hostname = %q, want sibling.example", got)
+		}
+	})
+}
+
+func TestGraph_ReversedPaths_NoDanglingLane(t *testing.T) {
+	a := testTrace("A", "t", "8.8.8.8", true,
+		[]string{"203.0.113.1"}, []string{"203.0.113.2"}, []string{"8.8.8.8"})
+	b := testTrace("B", "t", "8.8.8.8", true,
+		[]string{"203.0.113.2"}, []string{"203.0.113.1"}, []string{"8.8.8.8"})
+
+	buf := new(bytes.Buffer)
+	if err := NewGraphRenderer(buf, true).Render([]*hop.TraceResult{a, b}); err != nil {
+		t.Fatalf("unexpected render error: %v", err)
+	}
+	out := buf.String()
+
+	foundTarget := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "8.8.8.8") && strings.Contains(line, "◎") {
+			foundTarget = true
+			if strings.Contains(line, "│") {
+				t.Errorf("target row has dangling lane glyph %q:\n%s", line, out)
+			}
+		}
+	}
+	if !foundTarget {
+		t.Errorf("target row not found in output:\n%s", out)
+	}
+}
+
+func TestGraphRenderer_ASOverview_CGNATLabeledPrivate(t *testing.T) {
+	tr := testTrace("Local", "t", "8.8.8.8", true,
+		[]string{"100.64.0.1"}, []string{"8.8.8.8"})
+	tr.Hops[1].Enrichment = hop.Enrichment{ASN: 15169, ASOrg: "GOOGLE"}
+
+	buf := new(bytes.Buffer)
+	if err := NewGraphRenderer(buf, true).Render([]*hop.TraceResult{tr}); err != nil {
+		t.Fatalf("unexpected render error: %v", err)
+	}
+	out := buf.String()
+
+	foundOverview := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "○─▶") {
+			foundOverview = true
+			if !strings.Contains(line, "private") {
+				t.Errorf("expected CGNAT hop to render as 'private' in AS overview: %q", line)
+			}
+			if strings.Contains(line, "?") {
+				t.Errorf("CGNAT hop must not render as '?' in AS overview: %q", line)
+			}
+		}
+	}
+	if !foundOverview {
+		t.Fatalf("AS overview line not found in output:\n%s", out)
 	}
 }

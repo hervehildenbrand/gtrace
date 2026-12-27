@@ -61,7 +61,7 @@ func (l *IXLookup) loadKnownPrefixes() {
 	}{
 		// DE-CIX Frankfurt
 		{"80.81.192.0/21", "DE-CIX", "Frankfurt", "DE"},
-		{"2001:7f8::/32", "DE-CIX", "Frankfurt", "DE"},
+		{"2001:7f8::/48", "DE-CIX", "Frankfurt", "DE"},
 
 		// AMS-IX Amsterdam
 		{"80.249.208.0/21", "AMS-IX", "Amsterdam", "NL"},
@@ -130,16 +130,32 @@ func (l *IXLookup) Lookup(ctx context.Context, ip net.IP) (*IXResult, error) {
 		return &IXResult{}, nil
 	}
 
-	// Check against known prefixes
-	for _, info := range l.prefixes {
-		if info.prefix.Contains(ip) {
-			return &IXResult{
-				Matched: true,
-				Name:    info.name,
-				City:    info.city,
-				Country: info.country,
-			}, nil
+	// Check all matching prefixes and choose the longest CIDR match.
+	var (
+		best     ixPrefixInfo
+		bestCIDR string
+		bestOnes = -1
+		found    bool
+	)
+	for cidr, info := range l.prefixes {
+		if !info.prefix.Contains(ip) {
+			continue
 		}
+		ones, _ := info.prefix.Mask.Size()
+		if !found || ones > bestOnes || (ones == bestOnes && cidr < bestCIDR) {
+			best = info
+			bestCIDR = cidr
+			bestOnes = ones
+			found = true
+		}
+	}
+	if found {
+		return &IXResult{
+			Matched: true,
+			Name:    best.name,
+			City:    best.city,
+			Country: best.country,
+		}, nil
 	}
 
 	// Not found in known prefixes

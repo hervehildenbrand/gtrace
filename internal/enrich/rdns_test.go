@@ -39,6 +39,17 @@ func TestRDNSLookup_CleanHostname_RemovesTrailingDot(t *testing.T) {
 	}
 }
 
+func TestRDNSLookup_CleanHostname_StripsControlChars(t *testing.T) {
+	lookup := NewRDNSLookup()
+
+	if got := lookup.cleanHostname("dns.\x1b[31mgoogle."); got != "dns.[31mgoogle" {
+		t.Errorf("cleanHostname = %q, want %q", got, "dns.[31mgoogle")
+	}
+	if got := lookup.cleanHostname("dns.google.\x1b"); got != "dns.google" {
+		t.Errorf("cleanHostname trailing dot before control char = %q, want %q", got, "dns.google")
+	}
+}
+
 func TestRDNSLookup_CleanHostname_HandlesNoDot(t *testing.T) {
 	lookup := NewRDNSLookup()
 

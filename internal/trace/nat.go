@@ -40,61 +40,6 @@ func (n NATInfo) String() string {
 	return "[NAT]"
 }
 
-// IPIDMaxSequentialGap is the maximum gap between IP IDs that's still considered sequential.
-// Some packet loss or reordering can cause small gaps.
-const IPIDMaxSequentialGap = 100
-
-// DetectNATFromIPID analyzes IP ID values to detect NAT.
-// NAT devices often rewrite IP ID fields, causing non-sequential IDs.
-// Returns true if NAT is likely based on IP ID pattern analysis.
-func DetectNATFromIPID(ipIDs []uint16) bool {
-	if len(ipIDs) < 2 {
-		return false
-	}
-
-	// Check for all-zeros pattern (common in firewalls/NAT)
-	allZeros := true
-	for _, id := range ipIDs {
-		if id != 0 {
-			allZeros = false
-			break
-		}
-	}
-	if allZeros {
-		return true
-	}
-
-	// Check if IDs are sequential (normal behavior without NAT)
-	sequentialCount := 0
-	for i := 1; i < len(ipIDs); i++ {
-		if IPIDIsSequential(ipIDs[i-1], ipIDs[i]) {
-			sequentialCount++
-		}
-	}
-
-	// If most IDs are not sequential, likely NAT
-	totalPairs := len(ipIDs) - 1
-	sequentialRatio := float64(sequentialCount) / float64(totalPairs)
-
-	// If less than 50% are sequential, consider it NAT
-	return sequentialRatio < 0.5
-}
-
-// IPIDIsSequential checks if two IP IDs appear to be sequential.
-// Handles uint16 wraparound and allows small gaps.
-func IPIDIsSequential(id1, id2 uint16) bool {
-	// Calculate forward distance (handling wraparound)
-	var diff uint16
-	if id2 >= id1 {
-		diff = id2 - id1
-	} else {
-		// Wraparound case: id2 < id1
-		diff = (65535 - id1) + id2 + 1
-	}
-
-	return diff <= IPIDMaxSequentialGap
-}
-
 // DetectNATFromTTL checks if TTL values suggest NAT by comparing the forward
 // hop number with the inferred return path length. Uses the nmap/p0f method:
 // infer the initial TTL by rounding the observed response TTL up to the nearest
@@ -203,26 +148,5 @@ func GuessOSFromTTL(ttl int) string {
 		return "Cisco/Solaris"
 	default:
 		return "unknown"
-	}
-}
-
-// NATDetectionConfig holds configuration for NAT detection.
-type NATDetectionConfig struct {
-	// EnableIPIDTracking enables IP ID field analysis
-	EnableIPIDTracking bool
-
-	// EnableTTLAnalysis enables TTL-based NAT detection
-	EnableTTLAnalysis bool
-
-	// MinSamplesForDetection is the minimum number of samples needed
-	MinSamplesForDetection int
-}
-
-// DefaultNATDetectionConfig returns sensible defaults.
-func DefaultNATDetectionConfig() *NATDetectionConfig {
-	return &NATDetectionConfig{
-		EnableIPIDTracking:     true,
-		EnableTTLAnalysis:      true,
-		MinSamplesForDetection: 3,
 	}
 }

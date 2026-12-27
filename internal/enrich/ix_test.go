@@ -146,3 +146,58 @@ func TestGetIXNameFromPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestIXLookup_LongestPrefix(t *testing.T) {
+	lookup := NewIXLookup()
+
+	amsIP := net.ParseIP("2001:7f8:1::1")
+	for i := range 200 {
+		res, err := lookup.Lookup(nil, amsIP)
+		if err != nil {
+			t.Fatalf("iteration %d: unexpected error: %v", i, err)
+		}
+		if !res.IsIX() || res.Name != "AMS-IX" {
+			t.Fatalf("iteration %d: Lookup(%s) = %+v, want AMS-IX", i, amsIP, res)
+		}
+	}
+
+	decixIP := net.ParseIP("2001:7f8::1")
+	res, err := lookup.Lookup(nil, decixIP)
+	if err != nil {
+		t.Fatalf("unexpected error for %s: %v", decixIP, err)
+	}
+	if !res.IsIX() || res.Name != "DE-CIX" {
+		t.Errorf("Lookup(%s) = %+v, want DE-CIX", decixIP, res)
+	}
+
+	unlistedIP := net.ParseIP("2001:7f8:54::1")
+	res, err = lookup.Lookup(nil, unlistedIP)
+	if err != nil {
+		t.Fatalf("unexpected error for %s: %v", unlistedIP, err)
+	}
+	if res.IsIX() {
+		t.Errorf("Lookup(%s) = %+v, want no match", unlistedIP, res)
+	}
+
+	// Verify longest-prefix wins even when a broader /32 overlaps a /48.
+	_, broadNet, err := net.ParseCIDR("2001:7f8::/32")
+	if err != nil {
+		t.Fatalf("ParseCIDR failed: %v", err)
+	}
+	lookup.prefixes["2001:7f8::/32"] = ixPrefixInfo{
+		name:    "Broad-IX",
+		city:    "Unknown",
+		country: "XX",
+		prefix:  broadNet,
+	}
+	linxIP := net.ParseIP("2001:7f8:4::1")
+	for i := range 200 {
+		res, err := lookup.Lookup(nil, linxIP)
+		if err != nil {
+			t.Fatalf("overlap iteration %d: unexpected error: %v", i, err)
+		}
+		if !res.IsIX() || res.Name != "LINX" {
+			t.Fatalf("overlap iteration %d: Lookup(%s) = %+v, want LINX", i, linxIP, res)
+		}
+	}
+}

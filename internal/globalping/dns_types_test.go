@@ -203,3 +203,26 @@ func TestMeasurementOptions_DNSFields(t *testing.T) {
 		t.Errorf("expected query type 'MX', got %v", q["type"])
 	}
 }
+
+func TestDNSStatusCodeName(t *testing.T) {
+	tests := []struct {
+		code int
+		want string
+	}{
+		{0, "NOERROR"},
+		{1, "FORMERR"},
+		{2, "SERVFAIL"},
+		{3, "NXDOMAIN"},
+		{4, "NOTIMP"},
+		{5, "REFUSED"},
+		{6, "RCODE6"},
+		{9, "RCODE9"},
+		{15, "RCODE15"},
+	}
+
+	for _, tt := range tests {
+		if got := DNSStatusCodeName(tt.code); got != tt.want {
+			t.Errorf("DNSStatusCodeName(%d) = %q, want %q", tt.code, got, tt.want)
+		}
+	}
+}

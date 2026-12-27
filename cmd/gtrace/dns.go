@@ -165,26 +165,6 @@ Examples:
 	return cmd
 }
 
-// dnsStatusCodeName returns a human-readable name for a DNS status code.
-func dnsStatusCodeName(code int) string {
-	switch code {
-	case 0:
-		return "NOERROR"
-	case 1:
-		return "FORMERR"
-	case 2:
-		return "SERVFAIL"
-	case 3:
-		return "NXDOMAIN"
-	case 4:
-		return "NOTIMP"
-	case 5:
-		return "REFUSED"
-	default:
-		return fmt.Sprintf("RCODE%d", code)
-	}
-}
-
 func displayDNSResult(cmd *cobra.Command, pr *globalping.DNSProbeResult, traceMode bool) {
 	w := cmd.OutOrStdout()
 
@@ -212,7 +192,7 @@ func displayDNSResult(cmd *cobra.Command, pr *globalping.DNSProbeResult, traceMo
 
 	statusName := r.StatusCodeName
 	if statusName == "" {
-		statusName = dnsStatusCodeName(r.StatusCode)
+		statusName = globalping.DNSStatusCodeName(r.StatusCode)
 	}
 	fmt.Fprintf(w, "Status: %s (%d)\n", statusName, r.StatusCode)
 

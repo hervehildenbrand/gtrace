@@ -269,16 +269,6 @@ func (c *Client) WaitForMeasurement(ctx context.Context, id string) (*Measuremen
 	})
 }
 
-// RunMeasurement creates a measurement and waits for completion.
-func (c *Client) RunMeasurement(ctx context.Context, req *MeasurementRequest) (*MeasurementResult, error) {
-	resp, err := c.CreateMeasurement(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create measurement: %w", err)
-	}
-
-	return c.WaitForMeasurement(ctx, resp.ID)
-}
-
 // ListProbes retrieves available probes from the GlobalPing API.
 // Filters results client-side based on the provided filter criteria.
 // If filter is nil, returns all probes with status "ready".

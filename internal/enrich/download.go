@@ -79,69 +79,6 @@ func CheckDBStatus() DBStatus {
 	return status
 }
 
-// DownloadConfig holds configuration for database downloads.
-type DownloadConfig struct {
-	// LicenseKey is the MaxMind license key (required since Dec 2019)
-	LicenseKey string
-
-	// DataDir is the directory to store databases
-	DataDir string
-
-	// Databases is the list of databases to download
-	Databases []string
-}
-
-// DefaultDownloadConfig returns sensible defaults.
-func DefaultDownloadConfig() *DownloadConfig {
-	dir, _ := DataDir()
-	return &DownloadConfig{
-		DataDir: dir,
-		Databases: []string{
-			GeoLite2CityDB,
-		},
-	}
-}
-
-// DownloadResult represents the result of a download operation.
-type DownloadResult struct {
-	Database string
-	Success  bool
-	Path     string
-	Size     int64
-	Error    error
-}
-
-// DownloadDatabases downloads the specified databases.
-// Note: MaxMind requires a license key since December 2019.
-// Users need to register at https://www.maxmind.com/en/geolite2/signup
-func DownloadDatabases(cfg *DownloadConfig) ([]DownloadResult, error) {
-	if cfg.LicenseKey == "" {
-		return nil, fmt.Errorf("MaxMind license key required. Register at https://www.maxmind.com/en/geolite2/signup")
-	}
-
-	if err := EnsureDataDirAt(cfg.DataDir); err != nil {
-		return nil, fmt.Errorf("failed to create data directory: %w", err)
-	}
-
-	var results []DownloadResult
-
-	for _, db := range cfg.Databases {
-		result := DownloadResult{
-			Database: db,
-		}
-
-		// Download URL format for MaxMind
-		// https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-City&license_key=YOUR_KEY&suffix=tar.gz
-		// Note: Actual download implementation would require HTTP client and tar extraction
-		// For now, we provide the infrastructure
-
-		result.Error = fmt.Errorf("download not implemented - please download manually from MaxMind")
-		results = append(results, result)
-	}
-
-	return results, nil
-}
-
 // PrintDBStatus prints a formatted database status report.
 func PrintDBStatus() string {
 	status := CheckDBStatus()

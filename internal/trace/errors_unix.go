@@ -9,9 +9,6 @@ import (
 
 // Platform-specific error codes for Unix systems.
 var (
-	// errInProgress indicates a non-blocking connect is in progress.
-	errInProgress = syscall.EINPROGRESS
-
 	// errConnRefused indicates the connection was refused (RST received).
 	errConnRefused = syscall.ECONNREFUSED
 )

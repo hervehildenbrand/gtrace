@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
 // GeoResult contains the result of a GeoIP lookup.
@@ -43,6 +45,7 @@ func (g GeoResult) IsEmpty() bool {
 	return g.City == "" && g.Country == "" && g.Region == ""
 }
 
+// shortcut: ip-api.com free tier is HTTP-only; revisit if moving to a paid key or HTTPS provider
 const defaultGeoAPIBaseURL = "http://ip-api.com"
 
 // GeoLookup performs GeoIP lookups.
@@ -78,18 +81,7 @@ func (l *GeoLookup) Lookup(ctx context.Context, ip net.IP) (*GeoResult, error) {
 		return &GeoResult{}, nil
 	}
 
-	// Try database lookup first if available
-	if l.dbPath != "" {
-		if _, err := os.Stat(l.dbPath); err == nil {
-			result, err := l.lookupFromDB(ip)
-			if err == nil {
-				return result, nil
-			}
-			// Fall through to API on DB error
-		}
-	}
-
-	// Fallback to ip-api.com
+	// Lookup via ip-api.com (local MMDB lookup is not implemented).
 	result, err := l.lookupAPI(ctx, ip)
 	if err != nil {
 		return nil, err
@@ -139,20 +131,14 @@ func (l *GeoLookup) lookupAPI(ctx context.Context, ip net.IP) (*GeoResult, error
 	}
 
 	return &GeoResult{
-		City:        apiResp.City,
-		Country:     apiResp.CountryCode,
-		CountryName: apiResp.Country,
-		Region:      apiResp.RegionName,
+		City:        hop.CleanText(apiResp.City),
+		Country:     hop.CleanText(apiResp.CountryCode),
+		CountryName: hop.CleanText(apiResp.Country),
+		Region:      hop.CleanText(apiResp.RegionName),
 		Latitude:    apiResp.Lat,
 		Longitude:   apiResp.Lon,
-		Timezone:    apiResp.Timezone,
+		Timezone:    hop.CleanText(apiResp.Timezone),
 	}, nil
-}
-
-// lookupFromDB looks up IP in MaxMind database.
-func (l *GeoLookup) lookupFromDB(ip net.IP) (*GeoResult, error) {
-	// Placeholder for MaxMind database lookup
-	return nil, errors.New("database lookup not implemented")
 }
 
 // HasDatabase returns true if a GeoIP database is available.
@@ -211,6 +197,10 @@ func IsPrivateIP(ip net.IP) bool {
 		}
 		// 192.168.0.0/16
 		if ip4[0] == 192 && ip4[1] == 168 {
+			return true
+		}
+		// 100.64.0.0/10 (RFC 6598 CGNAT)
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
 			return true
 		}
 		// 169.254.0.0/16 (link-local)

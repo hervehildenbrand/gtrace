@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
 // RDNSLookup performs reverse DNS lookups.
@@ -67,5 +69,5 @@ func (l *RDNSLookup) formatPTRQuery(ip net.IP) string {
 
 // cleanHostname removes the trailing dot from DNS names.
 func (l *RDNSLookup) cleanHostname(hostname string) string {
-	return strings.TrimSuffix(hostname, ".")
+	return strings.TrimSuffix(hop.CleanText(hostname), ".")
 }

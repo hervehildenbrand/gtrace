@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+
 	"github.com/hervehildenbrand/gtrace/internal/trace"
 	"github.com/spf13/cobra"
 )
@@ -20,6 +22,9 @@ including PMTUD black holes (hops that silently drop oversized packets).
 Equivalent to: gtrace <target> --mtu --simple`,
 		Args: cobra.ExactArgs(1),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
+			if cfg.IPv4Only && cfg.IPv6Only {
+				return fmt.Errorf("-4/--ipv4 and -6/--ipv6 are mutually exclusive")
+			}
 			if err := validateTraceConfig(&cfg); err != nil {
 				return err
 			}
@@ -44,11 +49,13 @@ Equivalent to: gtrace <target> --mtu --simple`,
 	cfg.Port = 33434
 	cfg.ProbeSize = 64
 
+	cmd.Flags().BoolVarP(&cfg.IPv4Only, "ipv4", "4", false, "Use IPv4 only")
+	cmd.Flags().BoolVarP(&cfg.IPv6Only, "ipv6", "6", false, "Use IPv6 only")
 	cmd.Flags().StringVar(&cfg.Protocol, "protocol", "icmp", "Protocol: icmp|udp")
 	cmd.Flags().IntVar(&cfg.MaxHops, "max-hops", 30, "Maximum hops")
 	cmd.Flags().StringVar(&cfg.Timeout, "timeout", "500ms", "Per-hop timeout")
 	cmd.Flags().StringVarP(&cfg.Output, "output", "o", "", "Export to file (json/csv/txt)")
-	cmd.Flags().BoolVar(&cfg.Offline, "offline", false, "Disable online enrichment lookups")
+	cmd.Flags().BoolVar(&cfg.Offline, "offline", false, "Disable network enrichment lookups (keeps local IX lookup)")
 	cmd.Flags().BoolVar(&cfg.NoColor, "no-color", false, "Disable colors")
 	cmd.Flags().BoolVar(&cfg.DryRun, "dry-run", false, "Validate arguments without tracing")
 	_ = cmd.Flags().MarkHidden("dry-run")
