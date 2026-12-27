@@ -119,10 +119,8 @@ func (r *CompareRenderer) renderUnified(sources []*hop.TraceResult) error {
 		if name == "" {
 			name = fmt.Sprintf("Source %d", i+1)
 		}
-		if len(name) > colWidth {
-			name = name[:colWidth-3] + "..."
-		}
-		headerParts[i] = r.colorize(fmt.Sprintf("%-*s", colWidth, name), i)
+		name = FitText(name, colWidth)
+		headerParts[i] = r.colorize(name, i)
 	}
 	fmt.Fprintf(r.writer, "Hop │ %s\n", strings.Join(headerParts, " │ "))
 
@@ -164,11 +162,8 @@ func (r *CompareRenderer) renderUnified(sources []*hop.TraceResult) error {
 	// Summary row
 	sumParts := make([]string, numCols)
 	for i, src := range sources {
-		summary := r.formatSummary(src)
-		if len(summary) > colWidth {
-			summary = summary[:colWidth]
-		}
-		sumParts[i] = fmt.Sprintf("%-*s", colWidth, summary)
+		summary := FitText(r.formatSummary(src), colWidth)
+		sumParts[i] = summary
 	}
 	fmt.Fprintf(r.writer, "    │ %s\n", strings.Join(sumParts, " │ "))
 
@@ -287,8 +282,8 @@ func (r *CompareRenderer) formatHopCell(h *hop.Hop, colWidth int, maxRTT time.Du
 		asnTag = fmt.Sprintf("AS%d", h.Enrichment.ASN)
 	} else if h.Enrichment.ASOrg != "" {
 		asnTag = h.Enrichment.ASOrg
-		if len(asnTag) > 10 {
-			asnTag = asnTag[:7] + "..."
+		if lipgloss.Width(asnTag) > 10 {
+			asnTag = FitText(asnTag, 10)
 		}
 	}
 
@@ -322,26 +317,19 @@ func (r *CompareRenderer) formatHopCell(h *hop.Hop, colWidth int, maxRTT time.Du
 	var hostAsn string
 	if asnTag != "" {
 		// host + " " + asn
-		asnLen := len(asnTag)
+		asnLen := lipgloss.Width(asnTag)
 		hostMaxLen := hostAsnWidth - asnLen - 1
 		if hostMaxLen < 5 {
 			hostMaxLen = 5
 		}
-		if len(host) > hostMaxLen {
-			host = host[:hostMaxLen-3] + "..."
-		}
-		hostAsn = fmt.Sprintf("%-*s %s", hostMaxLen, host, asnTag)
+		hostAsn = FitText(host, hostMaxLen) + " " + asnTag
 	} else {
-		if len(host) > hostAsnWidth {
-			host = host[:hostAsnWidth-3] + "..."
-		}
-		hostAsn = fmt.Sprintf("%-*s", hostAsnWidth, host)
+		hostAsn = FitText(host, hostAsnWidth)
 	}
 
 	cell := fmt.Sprintf("%s %s", hostAsn, rttPart)
-	// Pad to colWidth using rune count (display width) not byte length,
-	// since spark chars are multi-byte UTF-8 but single display width.
-	displayLen := runeDisplayWidth(cell)
+	// Pad to colWidth using terminal display width.
+	displayLen := lipgloss.Width(cell)
 	if displayLen < colWidth {
 		cell = cell + strings.Repeat(" ", colWidth-displayLen)
 	}

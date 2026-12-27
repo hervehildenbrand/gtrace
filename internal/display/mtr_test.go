@@ -1,8 +1,10 @@
 package display
 
 import (
+	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -620,5 +622,199 @@ func TestMTRModel_Reset_ResetsCycleCount(t *testing.T) {
 	m, _ = m.Update(CycleCompleteMsg{Cycle: 6, Reached: true})
 	if got := m.(*MTRModel).cycles; got != 1 {
 		t.Errorf("expected cycles 1 on next cycle after reset, got %d", got)
+	}
+}
+
+func TestMTRView_ShowsMTUAndNAT(t *testing.T) {
+	model := NewMTRModel("example.com", "192.0.2.10")
+	var m tea.Model = model
+	m, _ = m.Update(ProbeResultMsg{
+		TTL:          1,
+		IP:           net.ParseIP("192.0.2.1"),
+		RTT:          5 * time.Millisecond,
+		MTU:          1400,
+		MTUBlackhole: true,
+		NAT:          true,
+	})
+	m, _ = m.Update(ProbeResultMsg{
+		TTL:     2,
+		Timeout: true,
+		MTU:     1492,
+	})
+
+	view := m.(*MTRModel).View()
+	if !containsString(view, "[MTU:1400!]") {
+		t.Errorf("expected [MTU:1400!] in view, got:\n%s", view)
+	}
+	if !containsString(view, "[NAT]") {
+		t.Errorf("expected [NAT] in view, got:\n%s", view)
+	}
+	if !containsString(view, "[MTU:1492]") {
+		t.Errorf("expected [MTU:1492] on silent timeout hop in view, got:\n%s", view)
+	}
+}
+
+func TestTargetTTL(t *testing.T) {
+	target := net.ParseIP("192.0.2.9")
+	if got := TargetTTL(nil, target); got != 0 {
+		t.Errorf("TargetTTL(nil) = %d, want 0", got)
+	}
+	if got := TargetTTL(map[int]*HopStats{}, nil); got != 0 {
+		t.Errorf("TargetTTL(empty, nil) = %d, want 0", got)
+	}
+
+	s1 := NewHopStats(1)
+	s1.AddProbe(net.ParseIP("192.0.2.1"), time.Millisecond)
+	s3 := NewHopStats(3)
+	s3.AddProbe(target, 3*time.Millisecond)
+	s5 := NewHopStats(5)
+	s5.AddProbe(target, 5*time.Millisecond)
+
+	stats := map[int]*HopStats{1: s1, 3: s3, 5: s5}
+	if got := TargetTTL(stats, net.ParseIP("192.0.2.99")); got != 0 {
+		t.Errorf("TargetTTL(unmatched) = %d, want 0", got)
+	}
+	if got := TargetTTL(stats, target); got != 3 {
+		t.Errorf("TargetTTL = %d, want smallest matching TTL 3", got)
+	}
+
+	// Model hides rows beyond TargetTTL and shows them again if path lengthens.
+	var m tea.Model = NewMTRModel("target.example", "192.0.2.9")
+	m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 3, IP: target, RTT: 3 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 4, IP: net.ParseIP("192.0.2.8"), RTT: 4 * time.Millisecond})
+
+	ordered := m.(*MTRModel).GetOrderedStats()
+	if len(ordered) != 2 || ordered[1].TTL != 2 {
+		t.Fatalf("expected visible TTLs [1, 2], got %d rows", len(ordered))
+	}
+	if containsString(m.(*MTRModel).View(), "192.0.2.8") {
+		t.Errorf("expected phantom row TTL 4 (192.0.2.8) to be hidden")
+	}
+
+	// Path lengthens: TTL 2 and 3 become transit routers, TTL 4 becomes target.
+	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: net.ParseIP("192.0.2.2"), RTT: 2 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 3, IP: net.ParseIP("192.0.2.3"), RTT: 3 * time.Millisecond})
+	m, _ = m.Update(ProbeResultMsg{TTL: 4, IP: target, RTT: 4 * time.Millisecond})
+
+	ordered = m.(*MTRModel).GetOrderedStats()
+	if len(ordered) != 4 || ordered[3].TTL != 4 {
+		t.Fatalf("expected TTLs [1..4] after path lengthens, got %d rows", len(ordered))
+	}
+}
+
+func TestMTR_ResetWhilePaused_KeepsNames(t *testing.T) {
+	ip := net.ParseIP("192.0.2.1")
+	var m tea.Model = NewMTRModel("example.com", "192.0.2.10")
+	m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: ip, RTT: 5 * time.Millisecond})
+	m, _ = m.Update(EnrichmentMsg{
+		IP:         "192.0.2.1",
+		Enrichment: hop.Enrichment{ASN: 64500, Hostname: "gw.example"},
+	})
+	m, _ = m.Update(CycleCompleteMsg{Cycle: 2, Reached: false})
+
+	// Pause, reset, resume.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+
+	mtr := m.(*MTRModel)
+	if mtr.cycles != 0 || len(mtr.stats) != 0 {
+		t.Fatalf("expected cycles=0 and empty stats after reset, got cycles=%d stats=%d", mtr.cycles, len(mtr.stats))
+	}
+
+	// Next probe without inline enrichment should immediately reuse cached name and ASN.
+	m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: ip, RTT: 4 * time.Millisecond})
+	mtr = m.(*MTRModel)
+	if mtr.stats[1].Sent != 1 {
+		t.Errorf("expected Sent=1 after reset + 1 probe, got %d", mtr.stats[1].Sent)
+	}
+	view := mtr.View()
+	if !containsString(view, "gw.example") {
+		t.Errorf("expected cached hostname 'gw.example' preserved after reset, got:\n%s", view)
+	}
+	if !containsString(view, "[AS64500]") {
+		t.Errorf("expected cached ASN '[AS64500]' preserved after reset, got:\n%s", view)
+	}
+}
+
+func TestMTR_SlowEnrichment_DoesNotDelayProbes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int64
+	var active atomic.Int64
+	var peak atomic.Int64
+
+	lookup := func(ctx context.Context, ip net.IP) hop.Enrichment {
+		calls.Add(1)
+		cur := active.Add(1)
+		for {
+			prev := peak.Load()
+			if cur <= prev || peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer active.Add(-1)
+
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			return hop.Enrichment{}
+		}
+		return hop.Enrichment{Hostname: "host-" + ip.String()}
+	}
+
+	events := make(chan tea.Msg, 32)
+	pool := NewEnrichmentPool(ctx, events, 8, lookup)
+
+	ips := []net.IP{
+		net.ParseIP("192.0.2.1"),
+		net.ParseIP("192.0.2.2"),
+		net.ParseIP("192.0.2.3"),
+		net.ParseIP("192.0.2.4"),
+		net.ParseIP("192.0.2.5"),
+	}
+
+	start := time.Now()
+	for i, ip := range ips {
+		pool.Enqueue(ip)
+		pool.Enqueue(ip) // duplicate must be deduplicated
+		events <- ProbeResultMsg{TTL: i + 1, IP: ip, RTT: time.Millisecond}
+	}
+
+	gotProbes := 0
+	gotEnrich := 0
+	for gotProbes < len(ips) {
+		msg := <-events
+		switch msg.(type) {
+		case ProbeResultMsg:
+			gotProbes++
+		case EnrichmentMsg:
+			gotEnrich++
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		t.Fatalf("slow enrichment delayed probes: took %v (want < 200ms)", elapsed)
+	}
+
+	// Wait for in-flight lookups before closing events and verify deduplication + bound.
+	pool.Wait()
+	close(events)
+	for msg := range events {
+		if _, ok := msg.(EnrichmentMsg); ok {
+			gotEnrich++
+		}
+	}
+
+	if gotEnrich != len(ips) {
+		t.Errorf("got %d EnrichmentMsg, want %d", gotEnrich, len(ips))
+	}
+	if got := calls.Load(); got != int64(len(ips)) {
+		t.Errorf("got %d lookup calls, want %d (deduplicated)", got, len(ips))
+	}
+	if got := peak.Load(); got > 8 {
+		t.Errorf("peak concurrent lookups = %d, want <= 8", got)
 	}
 }

@@ -3,10 +3,12 @@ package display
 import (
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
 // MultiProbeResultMsg wraps a ProbeResultMsg with a target index.
@@ -109,6 +111,11 @@ func (m *SplitMTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.models[msg.TargetIndex].handleProbeResult(msg.Probe)
 		}
 
+	case EnrichmentMsg:
+		for _, model := range m.models {
+			model.handleEnrichment(msg)
+		}
+
 	case MultiCycleCompleteMsg:
 		if msg.TargetIndex >= 0 && msg.TargetIndex < len(m.models) {
 			model := m.models[msg.TargetIndex]
@@ -141,18 +148,6 @@ func (m *SplitMTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case TickMsg:
 		// Refresh
-
-	case interface{ isSpinnerTick() }:
-		// Forward spinner ticks to first model
-		if len(m.models) > 0 {
-			var cmd tea.Cmd
-			var updated tea.Model
-			updated, cmd = m.models[0].Update(msg)
-			if um, ok := updated.(*MTRModel); ok {
-				m.models[0] = um
-			}
-			return m, cmd
-		}
 	}
 
 	return m, nil
@@ -207,7 +202,23 @@ func (m *SplitMTRModel) View() string {
 
 	// Shared help bar
 	b.WriteString("\n")
-	b.WriteString("Press 'e' expand ECMP, 'n' DNS/IP, 'p' pause all, 'r' reset all, 'q' quit")
+	paused := false
+	modeStr := "[DNS]"
+	if len(m.models) > 0 {
+		m.models[0].mu.RLock()
+		paused = m.models[0].paused
+		switch m.models[0].displayMode {
+		case DisplayModeIP:
+			modeStr = "[IP]"
+		case DisplayModeBoth:
+			modeStr = "[Both]"
+		}
+		m.models[0].mu.RUnlock()
+	}
+	if paused {
+		b.WriteString("PAUSED | ")
+	}
+	b.WriteString(fmt.Sprintf("%s Press 'e' expand ECMP, 'n' DNS/IP, 'p' pause all, 'r' reset all, 'q' quit", modeStr))
 
 	return b.String()
 }
@@ -221,68 +232,78 @@ func (m *SplitMTRModel) renderPane(model *MTRModel, paneWidth int) []string {
 
 	// Title
 	title := fmt.Sprintf("gtr → %s (%s)", model.target, model.targetIP)
-	if len(title) > paneWidth {
-		title = title[:paneWidth-3] + "..."
-	}
-	lines = append(lines, padOrTruncate(title, paneWidth))
+	lines = append(lines, FitText(title, paneWidth))
 	lines = append(lines, strings.Repeat("─", paneWidth))
 
 	// Compact header
 	header := fmt.Sprintf("%-3s %-15s %5s %4s %7s %7s", "Hop", "Host", "Loss%", "Snt", "Avg", "Last")
-	lines = append(lines, padOrTruncate(header, paneWidth))
+	lines = append(lines, FitText(header, paneWidth))
 	lines = append(lines, strings.Repeat("─", paneWidth))
 
 	// Hops
 	orderedStats := model.getOrderedStatsLocked()
 	for _, stats := range orderedStats {
-		line := m.formatCompactRow(stats, paneWidth)
-		lines = append(lines, padOrTruncate(line, paneWidth))
+		line := m.formatCompactRow(model, stats)
+		lines = append(lines, FitText(line, paneWidth))
+		if model.showECMP && stats.HasECMP() {
+			sorted := stats.SortedIPs()
+			if len(sorted) >= 2 {
+				secondary := sorted[1:]
+				for i, info := range secondary {
+					connector := "├─ "
+					if i == len(secondary)-1 {
+						connector = "└─ "
+					}
+					subHost := info.IP.String()
+					if info.Enrichment.Hostname != "" {
+						subHost += " (" + info.Enrichment.Hostname + ")"
+					}
+					subLine := fmt.Sprintf("    %s%s ×%d", connector, subHost, info.Count)
+					lines = append(lines, FitText(subLine, paneWidth))
+				}
+			}
+		}
 	}
 
 	// Status
 	lines = append(lines, strings.Repeat("─", paneWidth))
-	status := fmt.Sprintf("Cycles: %d | Hops: %d", model.cycles, len(model.stats))
-	lines = append(lines, padOrTruncate(status, paneWidth))
+	status := fmt.Sprintf("Cycles: %d | Hops: %d", model.cycles, len(orderedStats))
+	lines = append(lines, FitText(status, paneWidth))
 
 	return lines
 }
 
-// formatCompactRow formats a compact hop row for split-pane display.
-func (m *SplitMTRModel) formatCompactRow(stats *HopStats, paneWidth int) string {
-	ip := stats.PrimaryIP()
-	host := "*"
-	if ip != nil {
-		host = ip.String()
-		e := stats.PrimaryEnrichment()
+// formatCompactHost formats a host according to the active display mode.
+func formatCompactHost(ip net.IP, e hop.Enrichment, mode DisplayMode) string {
+	if ip == nil {
+		return "*"
+	}
+	ipStr := ip.String()
+	switch mode {
+	case DisplayModeIP:
+		return ipStr
+	case DisplayModeBoth:
 		if e.Hostname != "" {
-			host = e.Hostname
+			return ipStr + " (" + e.Hostname + ")"
 		}
+		return ipStr
+	default:
+		if e.Hostname != "" {
+			return e.Hostname
+		}
+		return ipStr
 	}
+}
 
-	// Truncate host to fit
-	maxHost := 15
-	if len(host) > maxHost {
-		host = host[:maxHost-3] + "..."
-	}
+// formatCompactRow formats a compact hop row for split-pane display.
+func (m *SplitMTRModel) formatCompactRow(model *MTRModel, stats *HopStats) string {
+	host := FitText(formatCompactHost(stats.PrimaryIP(), stats.PrimaryEnrichment(), model.displayMode), 15)
 
 	avg := float64(stats.AvgRTT()) / float64(1e6) // nanoseconds to ms
 	last := float64(stats.LastRTT) / float64(1e6)
 
-	return fmt.Sprintf("%3d %-15s %4.1f%% %4d %6.1fms %6.1fms",
+	return fmt.Sprintf("%3d %s %4.1f%% %4d %6.1fms %6.1fms",
 		stats.TTL, host, stats.LossPercent(), stats.Sent, avg, last)
-}
-
-// padOrTruncate ensures a string is exactly the given width.
-func padOrTruncate(s string, width int) string {
-	// Simple approach: works for ASCII. ANSI codes would need special handling,
-	// but split pane uses plain text rendering.
-	if len(s) > width {
-		return s[:width]
-	}
-	if len(s) < width {
-		return s + strings.Repeat(" ", width-len(s))
-	}
-	return s
 }
 
 // RunSplitMTR runs the split-pane MTR TUI program using a single ordered event channel and shared pause flag.

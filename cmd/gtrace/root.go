@@ -15,6 +15,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/internal/export"
@@ -461,39 +462,18 @@ func runLocalTrace(ctx context.Context, cmd *cobra.Command, cfg *Config) (*hop.T
 	return runLocalTraceMTR(ctx, cmd, cfg, enricher, targetIP, timeout)
 }
 
-// probeEnrichCache caches hop enrichment per IP so subsequent probes (including
-// after pressing 'r' to reset MTR stats) reattach enrichment without extra lookups.
-type probeEnrichCache struct {
-	mu      sync.Mutex
-	entries map[string]hop.Enrichment
-}
-
-func newProbeEnrichCache() *probeEnrichCache {
-	return &probeEnrichCache{entries: make(map[string]hop.Enrichment)}
-}
-
-func (c *probeEnrichCache) get(ctx context.Context, enricher enrich.EnricherInterface, ttl int, ip net.IP, rtt time.Duration) hop.Enrichment {
-	if ip == nil || enricher == nil {
-		return hop.Enrichment{}
+// newEnrichLookup wraps an enricher in a callback suitable for display.EnrichmentPool.
+func newEnrichLookup(enricher enrich.EnricherInterface) func(context.Context, net.IP) hop.Enrichment {
+	if enricher == nil {
+		return nil
 	}
-	ipStr := ip.String()
-	c.mu.Lock()
-	if cached, ok := c.entries[ipStr]; ok {
-		c.mu.Unlock()
-		return cached
+	return func(ctx context.Context, ip net.IP) hop.Enrichment {
+		e, err := enricher.EnrichIP(ctx, ip)
+		if err != nil || e == nil {
+			return hop.Enrichment{}
+		}
+		return *e
 	}
-	c.mu.Unlock()
-
-	h := hop.NewHop(ttl)
-	h.AddProbe(ip, rtt)
-	enricher.EnrichHop(ctx, h)
-
-	if ctx.Err() == nil {
-		c.mu.Lock()
-		c.entries[ipStr] = h.Enrichment
-		c.mu.Unlock()
-	}
-	return h.Enrichment
 }
 
 // runLocalTraceMTR runs a continuous MTR-style trace with the TUI.
@@ -536,8 +516,8 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 	tracerDone := make(chan struct{})
 	var traceFinished atomic.Bool
 
-	// Cache enrichment per IP so probes after reset retain hostnames/ASN/geo
-	enrichCache := newProbeEnrichCache()
+	// Bounded async enrichment pool (max 8 workers, one lookup per unique IP)
+	enrichPool := display.NewEnrichmentPool(mtrCtx, events, 8, newEnrichLookup(enricher))
 
 	// Run continuous tracer in background
 	go func() {
@@ -556,13 +536,19 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 				OriginalTTL:   pr.OriginalTTL,
 				FlowID:        pr.FlowID,
 				TransportInfo: pr.TransportInfo,
+				MTU:           pr.MTU,
+				MTUBlackhole:  pr.MTUBlackhole,
+				NAT:           pr.NAT,
 			}
-
-			msg.Enrichment = enrichCache.get(mtrCtx, enricher, pr.TTL, pr.IP, pr.RTT)
 
 			select {
 			case events <- msg:
 			case <-mtrCtx.Done():
+				return
+			}
+
+			if !pr.Timeout && pr.IP != nil {
+				enrichPool.Enqueue(pr.IP)
 			}
 		}
 
@@ -574,6 +560,7 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 		}
 
 		runErr := ct.Run(mtrCtx, targetIP, probeCallback, cycleCallback)
+		enrichPool.Wait()
 		if runErr == nil {
 			traceFinished.Store(true)
 		}
@@ -652,8 +639,8 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 	var paused atomic.Bool
 	var completedTargets atomic.Int64
 
-	// Cache enrichment per IP so probes after reset retain hostnames/ASN/geo
-	enrichCache := newProbeEnrichCache()
+	// Bounded async enrichment pool (max 8 workers, one lookup per unique IP)
+	enrichPool := display.NewEnrichmentPool(mtrCtx, events, 8, newEnrichLookup(enricher))
 
 	// Create multi-tracer
 	mct := trace.NewMultiContinuousTracer(traceCfg, tracers, targets, interval)
@@ -679,14 +666,20 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 					OriginalTTL:   pr.OriginalTTL,
 					FlowID:        pr.FlowID,
 					TransportInfo: pr.TransportInfo,
+					MTU:           pr.MTU,
+					MTUBlackhole:  pr.MTUBlackhole,
+					NAT:           pr.NAT,
 				},
 			}
-
-			msg.Probe.Enrichment = enrichCache.get(mtrCtx, enricher, pr.TTL, pr.IP, pr.RTT)
 
 			select {
 			case events <- msg:
 			case <-mtrCtx.Done():
+				return
+			}
+
+			if !pr.Timeout && pr.IP != nil {
+				enrichPool.Enqueue(pr.IP)
 			}
 		}
 
@@ -701,9 +694,15 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 			}
 		}
 
+		var doneMu sync.Mutex
+		var completed []int
 		doneCallback := func(targetIndex int, err error) {
 			if err == nil {
 				completedTargets.Add(1)
+				doneMu.Lock()
+				completed = append(completed, targetIndex)
+				doneMu.Unlock()
+				return
 			}
 			select {
 			case events <- display.RunDoneMsg{TargetIndex: targetIndex, Err: err}:
@@ -712,6 +711,13 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 		}
 
 		mct.Run(mtrCtx, probeCallback, cycleCallback, doneCallback)
+		enrichPool.Wait()
+		for _, targetIndex := range completed {
+			select {
+			case events <- display.RunDoneMsg{TargetIndex: targetIndex, Err: nil}:
+			case <-tuiDone:
+			}
+		}
 	}()
 
 	// Run split-pane TUI
@@ -955,6 +961,19 @@ func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) (*ho
 	return lastResult, nil
 }
 
+// fitMTRHostLabel formats host + optional ASN tag within colWidth terminal cells.
+func fitMTRHostLabel(host string, asn uint32, colWidth int) string {
+	asnTag := ""
+	if asn > 0 {
+		asnTag = fmt.Sprintf(" [AS%d]", asn)
+	}
+	maxHost := colWidth - lipgloss.Width(asnTag)
+	if maxHost > 0 && lipgloss.Width(host) > maxHost {
+		host = display.FitText(host, maxHost)
+	}
+	return display.FitText(host+asnTag, colWidth)
+}
+
 // displayMTRHop displays a single MTR hop with statistics.
 func displayMTRHop(w io.Writer, ttl int, mh *globalping.MTRHop) {
 	// Handle direct format (actual GlobalPing API response)
@@ -964,22 +983,13 @@ func displayMTRHop(w io.Writer, ttl int, mh *globalping.MTRHop) {
 			host = mh.ResolvedHostname
 		}
 
-		// Build combined host + ASN label, truncating hostname to preserve ASN
-		const colWidth = 30
-		asnTag := ""
-		if len(mh.ASN) > 0 && mh.ASN[0] > 0 {
-			asnTag = fmt.Sprintf(" [AS%d]", mh.ASN[0])
+		var asn uint32
+		if len(mh.ASN) > 0 {
+			asn = mh.ASN[0]
 		}
-		maxHost := colWidth - len(asnTag)
-		if len(host) > maxHost {
-			host = host[:maxHost-3] + "..."
-		}
-		hostLabel := host + asnTag
-		if len(hostLabel) > colWidth {
-			hostLabel = hostLabel[:colWidth]
-		}
+		hostLabel := fitMTRHostLabel(host, asn, 30)
 
-		fmt.Fprintf(w, "%3d  %-30s  %5.1f%%  %5d  %5d  %7.1fms  %7.1fms  %7.1fms\n",
+		fmt.Fprintf(w, "%3d  %s  %5.1f%%  %5d  %5d  %7.1fms  %7.1fms  %7.1fms\n",
 			ttl, hostLabel,
 			mh.Stats.Loss,
 			mh.Stats.Total,
@@ -1002,22 +1012,9 @@ func displayMTRHop(w io.Writer, ttl int, mh *globalping.MTRHop) {
 		if r.Hostname != "" && r.Hostname != r.Address {
 			host = r.Hostname
 		}
-		// Build combined host + ASN label, truncating hostname to preserve ASN
-		const colWidth = 30
-		asnTag := ""
-		if r.ASN > 0 {
-			asnTag = fmt.Sprintf(" [AS%d]", r.ASN)
-		}
-		maxHost := colWidth - len(asnTag)
-		if len(host) > maxHost {
-			host = host[:maxHost-3] + "..."
-		}
-		hostLabel := host + asnTag
-		if len(hostLabel) > colWidth {
-			hostLabel = hostLabel[:colWidth]
-		}
+		hostLabel := fitMTRHostLabel(host, r.ASN, 30)
 
-		fmt.Fprintf(w, "%3d  %-30s  %5.1f%%  %5d  %5d  %7.1fms  %7.1fms  %7.1fms\n",
+		fmt.Fprintf(w, "%3d  %s  %5.1f%%  %5d  %5d  %7.1fms  %7.1fms  %7.1fms\n",
 			ttl, hostLabel,
 			r.Stats.Loss,
 			r.Stats.Total,

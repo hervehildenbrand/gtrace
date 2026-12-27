@@ -581,3 +581,56 @@ func TestContinuousTracer_Pause(t *testing.T) {
 		t.Errorf("expected 2 trace calls after unpause, got %d", got)
 	}
 }
+
+func TestContinuousTracer_CarriesMTUAndNAT(t *testing.T) {
+	cfg := DefaultConfig()
+	mockTracer := &mockContinuousTracer{
+		traceFn: func(ctx context.Context, target net.IP, callback HopCallback) (*hop.TraceResult, error) {
+			result := hop.NewTraceResult(target.String(), target.String())
+
+			h1 := hop.NewHop(1)
+			h1.AddProbe(net.ParseIP("192.0.2.1"), 5*time.Millisecond)
+			h1.MTU = 1400
+			h1.MTUBlackhole = true
+			h1.NAT = true
+			result.AddHop(h1)
+			if callback != nil {
+				callback(h1)
+			}
+
+			h2 := hop.NewHop(2)
+			h2.AddTimeout()
+			h2.MTU = 1492
+			result.AddHop(h2)
+			if callback != nil {
+				callback(h2)
+			}
+
+			result.ReachedTarget = true
+			return result, nil
+		},
+	}
+
+	var got []ProbeResult
+	ct := NewContinuousTracer(cfg, mockTracer, time.Millisecond)
+	ct.Cycles = 1
+
+	err := ct.Run(context.Background(), net.ParseIP("192.0.2.10"), func(pr ProbeResult) {
+		got = append(got, pr)
+	}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 probe results, got %d", len(got))
+	}
+
+	if got[0].MTU != 1400 || !got[0].MTUBlackhole || !got[0].NAT {
+		t.Errorf("hop 1 = {MTU:%d MTUBlackhole:%v NAT:%v}, want {1400 true true}",
+			got[0].MTU, got[0].MTUBlackhole, got[0].NAT)
+	}
+	if !got[1].Timeout || got[1].MTU != 1492 || got[1].MTUBlackhole || got[1].NAT {
+		t.Errorf("hop 2 = {Timeout:%v MTU:%d MTUBlackhole:%v NAT:%v}, want {true 1492 false false}",
+			got[1].Timeout, got[1].MTU, got[1].MTUBlackhole, got[1].NAT)
+	}
+}

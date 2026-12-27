@@ -192,3 +192,113 @@ func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 		t.Errorf("expected target 0 error %v, got %v", wantErr, model.errs[0])
 	}
 }
+
+func TestSplitMTR_SharedHopNamedInBothPanes(t *testing.T) {
+	model := NewSplitMTRModel([]string{"alpha.example", "beta.example"}, []string{"192.0.2.10", "192.0.2.20"})
+	model.width = 120
+	sharedIP := net.ParseIP("192.0.2.1")
+
+	var m tea.Model = model
+	m, _ = m.Update(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe:       ProbeResultMsg{TTL: 1, IP: sharedIP, RTT: 5 * time.Millisecond},
+	})
+	m, _ = m.Update(MultiProbeResultMsg{
+		TargetIndex: 1,
+		Probe:       ProbeResultMsg{TTL: 1, IP: sharedIP, RTT: 6 * time.Millisecond},
+	})
+	m, _ = m.Update(EnrichmentMsg{
+		IP:         "192.0.2.1",
+		Enrichment: hop.Enrichment{ASN: 64500, Hostname: "gw.shared"},
+	})
+
+	split := m.(*SplitMTRModel)
+	if got := split.models[0].stats[1].PrimaryEnrichment().Hostname; got != "gw.shared" {
+		t.Errorf("pane 0 hostname = %q, want %q", got, "gw.shared")
+	}
+	if got := split.models[1].stats[1].PrimaryEnrichment().Hostname; got != "gw.shared" {
+		t.Errorf("pane 1 hostname = %q, want %q", got, "gw.shared")
+	}
+	view := split.View()
+	if got := strings.Count(view, "gw.shared"); got != 2 {
+		t.Errorf("expected 'gw.shared' in both panes (2 occurrences), got %d:\n%s", got, view)
+	}
+}
+
+func TestSplitMTR_KeysChangeView(t *testing.T) {
+	model := NewSplitMTRModel([]string{"alpha.example", "beta.example"}, []string{"192.0.2.10", "192.0.2.20"})
+	model.width = 120
+
+	var m tea.Model = model
+	m, _ = m.Update(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe: ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("192.0.2.21"),
+			RTT:        5 * time.Millisecond,
+			Enrichment: hop.Enrichment{Hostname: "gw.example"},
+		},
+	})
+	m, _ = m.Update(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe: ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("192.0.2.21"),
+			RTT:        6 * time.Millisecond,
+			Enrichment: hop.Enrichment{Hostname: "gw.example"},
+		},
+	})
+	m, _ = m.Update(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe: ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("192.0.2.22"),
+			RTT:        7 * time.Millisecond,
+			Enrichment: hop.Enrichment{Hostname: "gw2.example"},
+		},
+	})
+	m, _ = m.Update(MultiProbeResultMsg{
+		TargetIndex: 1,
+		Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.23"), RTT: 4 * time.Millisecond},
+	})
+
+	view := m.(*SplitMTRModel).View()
+	if !strings.Contains(view, "gw.example") || strings.Contains(view, "192.0.2.21") {
+		t.Errorf("default DNS view should show hostname and not IP, got:\n%s", view)
+	}
+
+	// Press 'n' -> IP mode
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	view = m.(*SplitMTRModel).View()
+	if !strings.Contains(view, "192.0.2.21") || strings.Contains(view, "gw.example") {
+		t.Errorf("IP view after 'n' should show IP and not hostname, got:\n%s", view)
+	}
+
+	// Press 'e' -> expand ECMP sub-rows
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	view = m.(*SplitMTRModel).View()
+	if !strings.Contains(view, "└─") || !strings.Contains(view, "192.0.2.22") {
+		t.Errorf("ECMP expanded view after 'e' should show sub-row for 192.0.2.22, got:\n%s", view)
+	}
+
+	// Press 'e' again -> collapse ECMP sub-rows
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	view = m.(*SplitMTRModel).View()
+	if strings.Contains(view, "└─") || strings.Contains(view, "├─") {
+		t.Errorf("ECMP collapsed view after second 'e' should hide sub-rows, got:\n%s", view)
+	}
+
+	// Press 'p' -> show PAUSED
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	view = m.(*SplitMTRModel).View()
+	if !strings.Contains(view, "PAUSED") {
+		t.Errorf("paused view after 'p' should show PAUSED, got:\n%s", view)
+	}
+
+	// Press 'p' again -> hide PAUSED
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	view = m.(*SplitMTRModel).View()
+	if strings.Contains(view, "PAUSED") {
+		t.Errorf("resumed view after second 'p' should hide PAUSED, got:\n%s", view)
+	}
+}

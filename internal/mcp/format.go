@@ -31,15 +31,9 @@ func formatProbeList(probes []globalping.Probe) string {
 		if len(p.Tags) > 0 {
 			tags = strings.Join(p.Tags, ", ")
 		}
-		cityStr := p.Location.City
-		if len(cityStr) > 20 {
-			cityStr = cityStr[:17] + "..."
-		}
-		networkStr := p.Location.Network
-		if len(networkStr) > 25 {
-			networkStr = networkStr[:22] + "..."
-		}
-		fmt.Fprintf(&sb, "%-20s  %-4s  %8d  %-25s  %s\n",
+		cityStr := display.FitText(p.Location.City, 20)
+		networkStr := display.FitText(p.Location.Network, 25)
+		fmt.Fprintf(&sb, "%s  %-4s  %8d  %s  %s\n",
 			cityStr,
 			p.Location.Country,
 			p.Location.ASN,
@@ -237,12 +231,10 @@ func formatMTRStats(stats map[int]*display.HopStats, cycles int, target string) 
 			}
 		}
 
-		// Truncate host to 40 chars
-		if len(host) > 40 {
-			host = host[:37] + "..."
-		}
+		// Fit host to 40 terminal cells
+		host = display.FitText(host, 40)
 
-		fmt.Fprintf(&sb, "%-4d %-40s %5.1f%% %5d %5d %7.1f %7.1f %7.1f %7.1f\n",
+		fmt.Fprintf(&sb, "%-4d %s %5.1f%% %5d %5d %7.1f %7.1f %7.1f %7.1f\n",
 			ttl,
 			host,
 			s.LossPercent(),
@@ -294,10 +286,8 @@ func formatMTRStats(stats map[int]*display.HopStats, cycles int, target string) 
 				if ipInfo.Enrichment.Hostname != "" {
 					subHost = fmt.Sprintf("%s (%s)", ipInfo.Enrichment.Hostname, ipInfo.IP.String())
 				}
-				if len(subHost) > 38 {
-					subHost = subHost[:35] + "..."
-				}
-				fmt.Fprintf(&sb, "       ├─ %-38s (seen %dx)\n", subHost, ipInfo.Count)
+				subHost = display.FitText(subHost, 38)
+				fmt.Fprintf(&sb, "       ├─ %s (seen %dx)\n", subHost, ipInfo.Count)
 			}
 		}
 	}

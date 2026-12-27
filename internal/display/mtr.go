@@ -1,6 +1,7 @@
 package display
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"sort"
@@ -28,6 +29,15 @@ type ProbeResultMsg struct {
 	OriginalTTL   int                // -1 = not set
 	FlowID        int                // ECMP flow identifier (0 = not tracked)
 	TransportInfo *hop.TransportInfo // Decoded transport header info (nil if --decode not used)
+	MTU           int                // Discovered MTU at this hop
+	MTUBlackhole  bool               // Hop silently drops oversized packets (no ICMP error)
+	NAT           bool               // NAT detected at this hop
+}
+
+// EnrichmentMsg delivers asynchronous enrichment data for a single IP.
+type EnrichmentMsg struct {
+	IP         string
+	Enrichment hop.Enrichment
 }
 
 // CycleCompleteMsg is sent when a trace cycle completes.
@@ -62,8 +72,9 @@ type MTRModel struct {
 	mu              sync.RWMutex
 	target          string
 	targetIP        string
-	stats           map[int]*HopStats // Keyed by TTL
-	maxTTL          int               // Highest TTL seen
+	stats           map[int]*HopStats         // Keyed by TTL
+	enrichments     map[string]hop.Enrichment // Cached enrichment per IP across resets
+	maxTTL          int                       // Highest TTL seen
 	cycles          int
 	cycleOffset     int
 	lastTracerCycle int
@@ -94,6 +105,7 @@ func NewMTRModel(target, targetIP string) *MTRModel {
 		target:      target,
 		targetIP:    targetIP,
 		stats:       make(map[int]*HopStats),
+		enrichments: make(map[string]hop.Enrichment),
 		running:     true,
 		paused:      false,
 		interval:    time.Second,
@@ -148,6 +160,9 @@ func (m *MTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case ProbeResultMsg:
 		m.handleProbeResult(msg)
 
+	case EnrichmentMsg:
+		m.handleEnrichment(msg)
+
 	case CycleCompleteMsg:
 		m.mu.Lock()
 		m.applyCycleCompleteLocked(msg.Cycle)
@@ -191,6 +206,15 @@ func (m *MTRModel) handleProbeResult(msg ProbeResultMsg) {
 		m.maxTTL = msg.TTL
 	}
 
+	// Update MTU and NAT even on timeout hops (EMSGSIZE can produce all-timeout hops with MTU set).
+	if msg.MTU > 0 {
+		stats.MTU = msg.MTU
+		stats.MTUBlackhole = msg.MTUBlackhole
+	}
+	if msg.NAT {
+		stats.NAT = true
+	}
+
 	// Record the probe result
 	if msg.Timeout {
 		stats.AddTimeout()
@@ -217,9 +241,15 @@ func (m *MTRModel) handleProbeResult(msg ProbeResultMsg) {
 			stats.FlowPaths[msg.FlowID][ipStr]++
 		}
 
-		// Update enrichment if provided (only on first response per IP)
-		if msg.Enrichment.ASN != 0 || msg.Enrichment.Hostname != "" {
-			stats.SetIPEnrichment(msg.IP, msg.Enrichment)
+		// Update enrichment if provided, or reuse cached enrichment (e.g. after reset).
+		if msg.IP != nil {
+			ipStr := msg.IP.String()
+			if msg.Enrichment != (hop.Enrichment{}) {
+				m.enrichments[ipStr] = msg.Enrichment
+				stats.SetIPEnrichment(msg.IP, msg.Enrichment)
+			} else if cached, ok := m.enrichments[ipStr]; ok {
+				stats.SetIPEnrichment(msg.IP, cached)
+			}
 		}
 
 		// Update MPLS labels
@@ -230,6 +260,23 @@ func (m *MTRModel) handleProbeResult(msg ProbeResultMsg) {
 		// Track transport info for decode display
 		if msg.TransportInfo != nil {
 			stats.LastTransportInfo = msg.TransportInfo
+		}
+	}
+}
+
+// handleEnrichment caches enrichment for an IP and applies it to matching hop stats.
+func (m *MTRModel) handleEnrichment(msg EnrichmentMsg) {
+	if msg.IP == "" || msg.Enrichment == (hop.Enrichment{}) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.enrichments[msg.IP] = msg.Enrichment
+	ip := net.ParseIP(msg.IP)
+	for _, s := range m.stats {
+		if _, seen := s.IPCounts[msg.IP]; seen {
+			s.SetIPEnrichment(ip, msg.Enrichment)
 		}
 	}
 }
@@ -445,6 +492,22 @@ func (m *MTRModel) formatStatsRow(stats *HopStats) string {
 		b.WriteString(mplsStyle.Render("[MPLS]"))
 	}
 
+	// NAT indicator
+	if stats.NAT {
+		b.WriteString(" ")
+		b.WriteString(timeoutStyle.Render("[NAT]"))
+	}
+
+	// MTU indicator ("!" marks a PMTUD black hole)
+	if stats.MTU > 0 {
+		marker := fmt.Sprintf("[MTU:%d]", stats.MTU)
+		if stats.MTUBlackhole {
+			marker = fmt.Sprintf("[MTU:%d!]", stats.MTU)
+		}
+		b.WriteString(" ")
+		b.WriteString(mtuStyle.Render(marker))
+	}
+
 	// Decode indicators (transport header info)
 	if stats.LastTransportInfo != nil {
 		ti := stats.LastTransportInfo
@@ -500,8 +563,8 @@ func (m *MTRModel) formatHostColumn(stats *HopStats) string {
 		// Hostname first (or IP if no hostname)
 		if hostname != "" {
 			displayHost := hostname
-			if len(displayHost) > maxHostnameLen {
-				displayHost = displayHost[:maxHostnameLen-3] + "..."
+			if lipgloss.Width(displayHost) > maxHostnameLen {
+				displayHost = FitText(displayHost, maxHostnameLen)
 			}
 			plainParts = append(plainParts, displayHost)
 			styledParts = append(styledParts, hostnameStyle.Render(displayHost))
@@ -544,8 +607,8 @@ func (m *MTRModel) formatHostColumn(stats *HopStats) string {
 		// Hostname in parentheses (truncated)
 		if hostname != "" {
 			displayHost := hostname
-			if len(displayHost) > 20 {
-				displayHost = displayHost[:17] + "..."
+			if lipgloss.Width(displayHost) > 20 {
+				displayHost = FitText(displayHost, 20)
 			}
 			hostStr := "(" + displayHost + ")"
 			plainParts = append(plainParts, hostStr)
@@ -568,15 +631,13 @@ func (m *MTRModel) formatHostColumn(stats *HopStats) string {
 		styledParts = append(styledParts, asnStyle.Render(ecmpStr))
 	}
 
-	// Calculate plain text length (with spaces between parts)
+	// Calculate plain text display width (with spaces between parts)
 	plainText := strings.Join(plainParts, " ")
-	plainLen := len(plainText)
+	plainLen := lipgloss.Width(plainText)
 
 	// Truncate if too long
 	if plainLen > colWidth {
-		// Rebuild with truncation
-		truncated := plainText[:colWidth-3] + "..."
-		return hopStyle.Render(truncated)
+		return hopStyle.Render(FitText(plainText, colWidth))
 	}
 
 	// Build styled output with padding
@@ -677,7 +738,7 @@ func (m *MTRModel) renderSparkline(rtts []time.Duration) string {
 func (m *MTRModel) renderStatusBar() string {
 	parts := []string{
 		fmt.Sprintf("Cycles: %d", m.cycles),
-		fmt.Sprintf("Hops: %d", len(m.stats)),
+		fmt.Sprintf("Hops: %d", len(m.getOrderedStatsLocked())),
 	}
 
 	// Check for MPLS and ECMP
@@ -755,10 +816,31 @@ func (m *MTRModel) updateECMPClassification() {
 	}
 }
 
-// getOrderedStatsLocked returns stats ordered by TTL. Must be called with lock held.
+// TargetTTL returns the smallest TTL whose LastIP equals target, or 0 if none match.
+func TargetTTL(stats map[int]*HopStats, target net.IP) int {
+	if target == nil {
+		return 0
+	}
+	minTTL := 0
+	for ttl, s := range stats {
+		if s == nil || s.LastIP == nil || !s.LastIP.Equal(target) {
+			continue
+		}
+		if minTTL == 0 || ttl < minTTL {
+			minTTL = ttl
+		}
+	}
+	return minTTL
+}
+
+// getOrderedStatsLocked returns visible stats ordered by TTL. Must be called with lock held.
 func (m *MTRModel) getOrderedStatsLocked() []*HopStats {
+	limit := TargetTTL(m.stats, net.ParseIP(m.targetIP))
 	result := make([]*HopStats, 0, len(m.stats))
 	for _, stats := range m.stats {
+		if limit > 0 && stats.TTL > limit {
+			continue
+		}
 		result = append(result, stats)
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -878,4 +960,101 @@ func classifyECMP(flowPaths map[int]map[string]int) string {
 	}
 
 	return ""
+}
+
+const defaultEnrichWorkers = 8
+
+// EnrichmentPool performs deduplicated, bounded async IP lookups and emits EnrichmentMsg values.
+type EnrichmentPool struct {
+	ctx     context.Context
+	events  chan<- tea.Msg
+	lookup  func(context.Context, net.IP) hop.Enrichment
+	workers int
+
+	mu     sync.Mutex
+	seen   map[string]bool
+	queue  []net.IP
+	active int
+	closed bool
+	wg     sync.WaitGroup
+}
+
+// NewEnrichmentPool creates a bounded async enrichment worker pool.
+// If maxWorkers <= 0, it defaults to 8 concurrent workers.
+func NewEnrichmentPool(ctx context.Context, events chan<- tea.Msg, maxWorkers int, lookup func(context.Context, net.IP) hop.Enrichment) *EnrichmentPool {
+	if maxWorkers <= 0 {
+		maxWorkers = defaultEnrichWorkers
+	}
+	return &EnrichmentPool{
+		ctx:     ctx,
+		events:  events,
+		lookup:  lookup,
+		workers: maxWorkers,
+		seen:    make(map[string]bool),
+	}
+}
+
+// Enqueue schedules an asynchronous lookup for ip without blocking.
+// Each unique IP is looked up at most once.
+func (p *EnrichmentPool) Enqueue(ip net.IP) {
+	if p == nil || ip == nil || p.events == nil || p.lookup == nil || p.ctx.Err() != nil {
+		return
+	}
+	ipStr := ip.String()
+	ipCopy := append(net.IP(nil), ip...)
+
+	p.mu.Lock()
+	if p.closed || p.seen[ipStr] {
+		p.mu.Unlock()
+		return
+	}
+	p.seen[ipStr] = true
+	if p.active < p.workers {
+		p.active++
+		p.wg.Add(1)
+		p.mu.Unlock()
+		go p.worker(ipCopy)
+		return
+	}
+	p.queue = append(p.queue, ipCopy)
+	p.mu.Unlock()
+}
+
+// Wait stops accepting new IPs and blocks until all in-flight lookups complete.
+func (p *EnrichmentPool) Wait() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.wg.Wait()
+}
+
+func (p *EnrichmentPool) worker(ip net.IP) {
+	defer p.wg.Done()
+	for {
+		if p.ctx.Err() == nil {
+			e := p.lookup(p.ctx, ip)
+			if e != (hop.Enrichment{}) && p.ctx.Err() == nil {
+				select {
+				case p.events <- EnrichmentMsg{IP: ip.String(), Enrichment: e}:
+				case <-p.ctx.Done():
+				}
+			}
+		}
+
+		p.mu.Lock()
+		if len(p.queue) == 0 || p.ctx.Err() != nil {
+			if p.ctx.Err() != nil {
+				p.queue = nil
+			}
+			p.active--
+			p.mu.Unlock()
+			return
+		}
+		ip = p.queue[0]
+		p.queue = p.queue[1:]
+		p.mu.Unlock()
+	}
 }

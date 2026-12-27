@@ -2,15 +2,10 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"net"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
-	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
 func TestRootCommand_RequiresTarget(t *testing.T) {
@@ -1146,71 +1141,5 @@ func TestRootCommand_RejectsInvalidCyclesCombinations(t *testing.T) {
 				t.Errorf("error = %v, want substring %q", err, tt.want)
 			}
 		})
-	}
-}
-
-type fakeEnricher struct {
-	calls atomic.Int64
-	fn    func(ctx context.Context, h *hop.Hop)
-}
-
-func (f *fakeEnricher) EnrichIP(ctx context.Context, ip net.IP) (*hop.Enrichment, error) {
-	return &hop.Enrichment{}, nil
-}
-
-func (f *fakeEnricher) EnrichHop(ctx context.Context, h *hop.Hop) {
-	f.calls.Add(1)
-	if f.fn != nil {
-		f.fn(ctx, h)
-	}
-}
-
-func (f *fakeEnricher) EnrichTrace(ctx context.Context, tr *hop.TraceResult) {}
-
-func TestProbeEnrichCache_ReattachesEnrichmentWithoutRelookup(t *testing.T) {
-	want := hop.Enrichment{ASN: 64500, Hostname: "gw.example.net"}
-	fe := &fakeEnricher{
-		fn: func(ctx context.Context, h *hop.Hop) {
-			if ctx.Err() == nil {
-				h.Enrichment = want
-			}
-		},
-	}
-
-	cache := newProbeEnrichCache()
-	ip := net.ParseIP("192.0.2.1")
-
-	// Nil inputs return empty without calling enricher.
-	if got := cache.get(context.Background(), nil, 1, ip, time.Millisecond); got != (hop.Enrichment{}) {
-		t.Fatalf("expected empty enrichment for nil enricher, got %+v", got)
-	}
-	if got := cache.get(context.Background(), fe, 1, nil, time.Millisecond); got != (hop.Enrichment{}) {
-		t.Fatalf("expected empty enrichment for nil ip, got %+v", got)
-	}
-	if fe.calls.Load() != 0 {
-		t.Fatalf("expected 0 enricher calls for nil inputs, got %d", fe.calls.Load())
-	}
-
-	// Cancelled context lookup must not poison cache.
-	cancelledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if got := cache.get(cancelledCtx, fe, 1, ip, time.Millisecond); got != (hop.Enrichment{}) {
-		t.Fatalf("expected empty enrichment on cancelled ctx, got %+v", got)
-	}
-	if fe.calls.Load() != 1 {
-		t.Fatalf("expected 1 call on cancelled ctx, got %d", fe.calls.Load())
-	}
-
-	// First live lookup populates cache; second lookup (e.g., after reset) reuses it.
-	got1 := cache.get(context.Background(), fe, 1, ip, 5*time.Millisecond)
-	if got1 != want {
-		t.Fatalf("expected %+v on first lookup, got %+v", want, got1)
-	}
-	got2 := cache.get(context.Background(), fe, 1, ip, 6*time.Millisecond)
-	if got2 != want {
-		t.Fatalf("expected cached %+v on subsequent lookup after reset, got %+v", want, got2)
-	}
-	if got := fe.calls.Load(); got != 2 {
-		t.Errorf("expected exactly 2 enricher calls (1 cancelled + 1 cached), got %d", got)
 	}
 }

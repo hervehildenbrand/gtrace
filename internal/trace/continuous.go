@@ -27,6 +27,9 @@ type ProbeResult struct {
 	OriginalTTL   int
 	FlowID        int
 	TransportInfo *hop.TransportInfo
+	MTU           int
+	MTUBlackhole  bool
+	NAT           bool
 }
 
 // ProbeCallback is called for each probe result.
@@ -95,6 +98,9 @@ func (ct *ContinuousTracer) Run(ctx context.Context, target net.IP, probeCallbac
 					OriginalTTL:   p.OriginalTTL,
 					FlowID:        p.FlowID,
 					TransportInfo: p.TransportInfo,
+					MTU:           h.MTU,
+					MTUBlackhole:  h.MTUBlackhole,
+					NAT:           h.NAT,
 				}
 				if probeCallback != nil {
 					probeCallback(pr)
