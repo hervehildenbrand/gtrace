@@ -7,10 +7,13 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 
-	"github.com/hervehildenbrand/gtrace/pkg/hop"
+	"github.com/hervehildenbrand/gtrace/internal/enrich"
 )
+
+const minSideBySidePaneWidth = 46
 
 // MultiProbeResultMsg wraps a ProbeResultMsg with a target index.
 type MultiProbeResultMsg struct {
@@ -27,7 +30,9 @@ type MultiCycleCompleteMsg struct {
 
 // SplitMTRModel renders multiple MTR targets side-by-side or stacked.
 type SplitMTRModel struct {
+	mu           sync.RWMutex
 	models       []*MTRModel
+	opts         MTROptions
 	width        int
 	height       int
 	pausedAtomic *atomic.Bool
@@ -38,12 +43,20 @@ type SplitMTRModel struct {
 
 // NewSplitMTRModel creates a split-pane model with one sub-model per target.
 func NewSplitMTRModel(targets, targetIPs []string) *SplitMTRModel {
+	return NewSplitMTRModelWithOptions(targets, targetIPs, MTROptions{})
+}
+
+// NewSplitMTRModelWithOptions creates a split-pane model configured by opts.
+func NewSplitMTRModelWithOptions(targets, targetIPs []string, opts MTROptions) *SplitMTRModel {
 	models := make([]*MTRModel, len(targets))
 	for i := range targets {
-		models[i] = NewMTRModel(targets[i], targetIPs[i])
+		models[i] = NewMTRModelWithOptions(targets[i], targetIPs[i], opts)
 	}
 	return &SplitMTRModel{
 		models: models,
+		opts:   opts,
+		width:  opts.Width,
+		height: opts.Height,
 		done:   make([]bool, len(targets)),
 		errs:   make([]error, len(targets)),
 	}
@@ -97,12 +110,14 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 		}
 
 	case ResizeEvent:
+		m.mu.Lock()
 		if msg.Width > 0 {
 			m.width = msg.Width
 		}
 		if msg.Height > 0 {
 			m.height = msg.Height
 		}
+		m.mu.Unlock()
 		if len(m.models) == 1 {
 			m.models[0].HandleEvent(msg)
 		}
@@ -129,6 +144,7 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 
 	case RunDoneMsg:
 		wasRunning := false
+		m.mu.Lock()
 		if msg.TargetIndex >= 0 && msg.TargetIndex < len(m.models) {
 			m.done[msg.TargetIndex] = true
 			m.errs[msg.TargetIndex] = msg.Err
@@ -151,8 +167,10 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 		}
 		if allDone {
 			m.completed = wasRunning && allOK
+			m.mu.Unlock()
 			return true
 		}
+		m.mu.Unlock()
 
 	case TickMsg:
 		// Refresh on next render tick.
@@ -163,57 +181,100 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 
 // Completed reports whether all targets finished cleanly without user quit or error.
 func (m *SplitMTRModel) Completed() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.completed
 }
 
 // Err returns the combined target errors, if any.
 func (m *SplitMTRModel) Err() error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return errors.Join(m.errs...)
 }
 
-// View renders the split-pane MTR view.
+func (m *SplitMTRModel) palette() Palette {
+	if m.opts.NoColor {
+		return NewPalette(false)
+	}
+	return DefaultPalette()
+}
+
+func padRightANSI(s string, width int) string {
+	clipped := clipANSILine(s, width)
+	if w := DisplayWidth(clipped); w < width {
+		return clipped + strings.Repeat(" ", width-w)
+	}
+	return clipped
+}
+
+// View renders the responsive split-pane (or stacked) MTR view.
 func (m *SplitMTRModel) View() string {
 	if len(m.models) == 0 {
 		return ""
 	}
 
-	// Single target: delegate to standard view
+	// Single target: delegate to standard single-target view.
 	if len(m.models) == 1 {
 		return m.models[0].View()
 	}
 
-	// Multi-target: render side-by-side (reworked in Task 4)
-	paneWidth := m.width / len(m.models)
-	if paneWidth < 40 {
-		paneWidth = 40
+	m.mu.RLock()
+	totalWidth := m.width
+	m.mu.RUnlock()
+	if totalWidth <= 0 {
+		totalWidth = defaultMTRWidth
+	}
+	if totalWidth < minTermWidth {
+		totalWidth = minTermWidth
 	}
 
-	panes := make([][]string, len(m.models))
-	maxLines := 0
-	for i, model := range m.models {
-		panes[i] = m.renderPane(model, paneWidth)
-		if len(panes[i]) > maxLines {
-			maxLines = len(panes[i])
-		}
-	}
+	p := m.palette()
+	sepWidth := 3 * (len(m.models) - 1)
+	paneWidth := (totalWidth - sepWidth) / len(m.models)
 
-	for i := range panes {
-		for len(panes[i]) < maxLines {
-			panes[i] = append(panes[i], strings.Repeat(" ", paneWidth))
-		}
-	}
+	var outLines []string
+	var ruleWidth int
 
-	var b strings.Builder
-	sep := " │ "
-	for line := 0; line < maxLines; line++ {
-		for i, pane := range panes {
+	if paneWidth < minSideBySidePaneWidth {
+		// Stacked fallback for narrow terminals.
+		ruleWidth = totalWidth
+		for i, model := range m.models {
 			if i > 0 {
-				b.WriteString(sep)
+				outLines = append(outLines, "")
 			}
-			b.WriteString(pane[line])
+			outLines = append(outLines, m.renderPane(p, model, totalWidth)...)
 		}
-		b.WriteString("\n")
+	} else {
+		ruleWidth = len(m.models)*paneWidth + sepWidth
+		panes := make([][]string, len(m.models))
+		maxLines := 0
+		for i, model := range m.models {
+			panes[i] = m.renderPane(p, model, paneWidth)
+			if len(panes[i]) > maxLines {
+				maxLines = len(panes[i])
+			}
+		}
+		blank := strings.Repeat(" ", paneWidth)
+		for i := range panes {
+			for len(panes[i]) < maxLines {
+				panes[i] = append(panes[i], blank)
+			}
+		}
+		sep := p.Dim(" │ ")
+		for line := 0; line < maxLines; line++ {
+			var row strings.Builder
+			for i, pane := range panes {
+				if i > 0 {
+					row.WriteString(sep)
+				}
+				row.WriteString(padRightANSI(pane[line], paneWidth))
+			}
+			outLines = append(outLines, row.String())
+		}
 	}
+
+	outLines = append(outLines, p.Rule(ruleWidth))
 
 	anyRunning := false
 	for _, model := range m.models {
@@ -226,113 +287,183 @@ func (m *SplitMTRModel) View() string {
 			break
 		}
 	}
-	if !anyRunning {
-		return strings.TrimSuffix(b.String(), "\n")
+	if anyRunning {
+		outLines = append(outLines, m.renderFooter(p, totalWidth))
 	}
 
-	b.WriteString("\n")
-	paused := false
-	modeStr := "[DNS]"
-	if len(m.models) > 0 {
-		m.models[0].mu.RLock()
-		paused = m.models[0].paused
-		switch m.models[0].displayMode {
-		case DisplayModeIP:
-			modeStr = "[IP]"
-		case DisplayModeBoth:
-			modeStr = "[Both]"
-		}
-		m.models[0].mu.RUnlock()
-	}
-	if paused {
-		b.WriteString("PAUSED | ")
-	}
-	b.WriteString(fmt.Sprintf("%s Press 'e' expand ECMP, 'n' DNS/IP, 'p' pause all, 'r' reset all, 'q' quit", modeStr))
-
-	return b.String()
+	return strings.Join(outLines, "\n")
 }
 
-// renderPane renders a single target's MTR view as lines, truncated/padded to paneWidth.
-func (m *SplitMTRModel) renderPane(model *MTRModel, paneWidth int) []string {
+func splitHopTag(stats *HopStats) string {
+	switch {
+	case stats.RateLimited:
+		return "RL?"
+	case stats.NAT:
+		return "NAT"
+	case stats.MTU > 0:
+		if stats.MTUBlackhole {
+			return fmt.Sprintf("MTU %d!", stats.MTU)
+		}
+		return fmt.Sprintf("MTU %d", stats.MTU)
+	case len(stats.MPLS) > 0:
+		return "MPLS"
+	case stats.HasECMP():
+		return fmt.Sprintf("ECMP×%d", stats.UniqueIPCount())
+	}
+	ip := stats.PrimaryIP()
+	if ip == nil {
+		return ""
+	}
+	if e := stats.PrimaryEnrichment(); e.ASN > 0 {
+		return fmt.Sprintf("AS%d", e.ASN)
+	}
+	if enrich.IsPrivateIP(ip) {
+		return "priv"
+	}
+	return ""
+}
+
+func (m *SplitMTRModel) renderPane(p Palette, model *MTRModel, paneWidth int) []string {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
 
+	orderedStats := model.getOrderedStatsLocked()
+	targetIP := net.ParseIP(model.targetIP)
+
 	var lines []string
 
-	title := fmt.Sprintf("gtr → %s (%s)", model.target, model.targetIP)
-	lines = append(lines, FitText(title, paneWidth))
-	lines = append(lines, strings.Repeat("─", paneWidth))
+	// Pane header: bold target + cyan (IP) + right-aligned status & counters.
+	leftPlain := model.target
+	leftStyled := p.Bold(model.target)
+	if model.targetIP != "" && model.target != model.targetIP {
+		leftPlain = fmt.Sprintf("%s (%s)", model.target, model.targetIP)
+		leftStyled = p.Bold(model.target) + " " + p.Cyan("("+model.targetIP+")")
+	}
+	statusPlain, statusStyled := model.statusBadgeLocked(p)
+	counts := fmt.Sprintf("%dc · %dh", model.cycles, len(orderedStats))
+	rightPlain := statusPlain + " " + counts
+	rightStyled := statusStyled + " " + p.Dim(counts)
+	lines = append(lines, padRightANSI(RenderHeader(p, leftPlain, leftStyled, rightPlain, rightStyled, paneWidth), paneWidth))
+	lines = append(lines, p.Rule(paneWidth))
 
-	header := fmt.Sprintf("%-3s %-15s %5s %4s %7s %7s", "Hop", "Host", "Loss%", "Snt", "Avg", "Last")
-	lines = append(lines, FitText(header, paneWidth))
-	lines = append(lines, strings.Repeat("─", paneWidth))
+	// Column layout: #(2) + " "(1) + Host(hostW) + " "(1) + Loss%(6) + " "(1) + Avg(6) + " "(1) + Last(6) [+ " "(1) + Tag(tagW)]
+	tagW := 0
+	var hostW int
+	switch {
+	case paneWidth >= 52:
+		tagW = 9
+		hostW = paneWidth - 34
+	case paneWidth >= minSideBySidePaneWidth:
+		tagW = 7
+		hostW = paneWidth - 32
+	default:
+		hostW = paneWidth - 24
+	}
+	if hostW < 14 {
+		hostW = 14
+	}
 
-	orderedStats := model.getOrderedStatsLocked()
+	var colHdr string
+	if tagW > 0 {
+		colHdr = fmt.Sprintf("%2s %s %6s %6s %6s %s",
+			"#", FitTextEllipsis("Host", hostW), "Loss%", "Avg", "Last", FitTextEllipsis("Tag", tagW))
+	} else {
+		colHdr = fmt.Sprintf("%2s %s %6s %6s %6s",
+			"#", FitTextEllipsis("Host", hostW), "Loss%", "Avg", "Last")
+	}
+	lines = append(lines, padRightANSI(p.Dim(colHdr), paneWidth))
+
 	for _, stats := range orderedStats {
-		line := m.formatCompactRow(model, stats)
-		lines = append(lines, FitText(line, paneWidth))
+		lines = append(lines, padRightANSI(m.formatPaneRowLocked(p, model, stats, targetIP, hostW, tagW), paneWidth))
 		if model.showECMP && stats.HasECMP() {
-			sorted := stats.SortedIPs()
-			if len(sorted) >= 2 {
-				secondary := sorted[1:]
-				for i, info := range secondary {
-					connector := "├─ "
-					if i == len(secondary)-1 {
-						connector = "└─ "
-					}
-					subHost := info.IP.String()
-					if info.Enrichment.Hostname != "" {
-						subHost += " (" + info.Enrichment.Hostname + ")"
-					}
-					subLine := fmt.Sprintf("    %s%s ×%d", connector, subHost, info.Count)
-					lines = append(lines, FitText(subLine, paneWidth))
-				}
+			for _, sub := range model.renderECMPSubRowsLocked(p, stats, paneWidth) {
+				lines = append(lines, padRightANSI(sub, paneWidth))
 			}
 		}
 	}
 
 	if model.err != nil {
-		lines = append(lines, FitText("Error: "+model.err.Error(), paneWidth))
+		errLine := p.Red(strings.TrimRight(FitTextEllipsis("Error: "+model.err.Error(), paneWidth), " "))
+		lines = append(lines, padRightANSI(errLine, paneWidth))
 	}
-
-	lines = append(lines, strings.Repeat("─", paneWidth))
-	status := fmt.Sprintf("Cycles: %d | Hops: %d", model.cycles, len(orderedStats))
-	lines = append(lines, FitText(status, paneWidth))
 
 	return lines
 }
 
-// formatCompactHost formats a host according to the active display mode.
-func formatCompactHost(ip net.IP, e hop.Enrichment, mode DisplayMode) string {
-	if ip == nil {
-		return "*"
+func (m *SplitMTRModel) formatPaneRowLocked(p Palette, model *MTRModel, stats *HopStats, targetIP net.IP, hostW, tagW int) string {
+	displayIP := stats.PrimaryIP()
+	enrichment := stats.PrimaryEnrichment()
+	isTarget := displayIP != nil && targetIP != nil && displayIP.Equal(targetIP)
+
+	ttlTxt := fmt.Sprintf("%2d", stats.TTL)
+	ttlCell := p.Dim(ttlTxt)
+	if isTarget {
+		ttlCell = p.Cyan(ttlTxt)
 	}
-	ipStr := ip.String()
-	switch mode {
-	case DisplayModeIP:
-		return ipStr
-	case DisplayModeBoth:
-		if e.Hostname != "" {
-			return ipStr + " (" + e.Hostname + ")"
-		}
-		return ipStr
+
+	rawHost, isIPOnly := formatHostForMode(displayIP, enrichment, model.displayMode)
+	fittedHost := FitTextEllipsis(rawHost, hostW)
+	var hostCell string
+	switch {
+	case displayIP == nil:
+		hostCell = p.Dim(fittedHost)
+	case isIPOnly:
+		hostCell = p.Cyan(fittedHost)
+	case isTarget:
+		hostCell = p.Bold(fittedHost)
 	default:
-		if e.Hostname != "" {
-			return e.Hostname
-		}
-		return ipStr
+		hostCell = fittedHost
 	}
+
+	loss := stats.LossPercent()
+	allTimeout := stats.Recv == 0 && stats.Sent > 0
+	lossCell := p.StyleLoss(loss, stats.RateLimited, allTimeout, fmt.Sprintf("%5.1f%%", loss))
+	avgCell := formatMTRRTT(p, stats.AvgRTT(), 6)
+	lastCell := formatMTRRTT(p, stats.LastRTT, 6)
+
+	row := fmt.Sprintf("%s %s %s %s %s", ttlCell, hostCell, lossCell, avgCell, lastCell)
+	if tagW > 0 {
+		tag := splitHopTag(stats)
+		if tag != "" {
+			fittedTag := strings.TrimRight(FitTextEllipsis(tag, tagW), " ")
+			row += " " + p.StyleTag(fittedTag)
+		}
+	}
+	return row
 }
 
-// formatCompactRow formats a compact hop row for split-pane display.
-func (m *SplitMTRModel) formatCompactRow(model *MTRModel, stats *HopStats) string {
-	host := FitText(formatCompactHost(stats.PrimaryIP(), stats.PrimaryEnrichment(), model.displayMode), 15)
+func (m *SplitMTRModel) renderFooter(p Palette, totalWidth int) string {
+	paused := false
+	modeLbl := "host:dns"
+	ecmpLbl := "ecmp"
+	if len(m.models) > 0 {
+		m.models[0].mu.RLock()
+		paused = m.models[0].paused
+		switch m.models[0].displayMode {
+		case DisplayModeIP:
+			modeLbl = "host:ip"
+		case DisplayModeBoth:
+			modeLbl = "host:both"
+		}
+		if m.models[0].showECMP {
+			ecmpLbl = "ecmp:open"
+		}
+		m.models[0].mu.RUnlock()
+	}
 
-	avg := float64(stats.AvgRTT()) / float64(1e6) // nanoseconds to ms
-	last := float64(stats.LastRTT) / float64(1e6)
+	pauseLbl := "pause all"
+	if paused {
+		pauseLbl = "resume all"
+	}
 
-	return fmt.Sprintf("%3d %s %4.1f%% %4d %6.1fms %6.1fms",
-		stats.TTL, host, stats.LossPercent(), stats.Sent, avg, last)
+	items := []string{
+		p.Bold("p") + " " + p.Dim(pauseLbl),
+		p.Bold("r") + " " + p.Dim("reset all"),
+		p.Bold("n") + " " + p.Dim(modeLbl),
+		p.Bold("e") + " " + p.Dim(ecmpLbl),
+		p.Bold("q") + " " + p.Dim("quit"),
+	}
+	return clipANSILine(" "+strings.Join(items, "  "), totalWidth)
 }
 
 // RunSplitMTR runs the split-pane live MTR view inline on out.
@@ -340,12 +471,12 @@ func RunSplitMTR(out io.Writer, in *os.File, targets, targetIPs []string, opts M
 	if !ShouldColor(out, opts.NoColor) {
 		opts.NoColor = true
 	}
-	model := NewSplitMTRModel(targets, targetIPs)
+	model := NewSplitMTRModelWithOptions(targets, targetIPs, opts)
 	model.pausedAtomic = paused
-	for _, sub := range model.models {
-		sub.opts = opts
-		if paused != nil {
-			sub.paused = paused.Load()
+	if paused != nil {
+		initial := paused.Load()
+		for _, sub := range model.models {
+			sub.paused = initial
 		}
 	}
 	return RunLive(out, in, model, events)

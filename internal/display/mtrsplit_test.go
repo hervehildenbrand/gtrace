@@ -87,7 +87,7 @@ func TestSplitMTRModel_ViewContainsBothTargets(t *testing.T) {
 	model.width = 120
 	model.height = 40
 
-	view := model.View()
+	view := StripANSI(model.View())
 
 	if !strings.Contains(view, "alpha.com") {
 		t.Error("view should contain first target name")
@@ -158,7 +158,7 @@ func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 	if !errors.Is(model.models[0].err, wantErr) {
 		t.Errorf("expected target 0 model error %v, got %v", wantErr, model.models[0].err)
 	}
-	view := model.View()
+	view := StripANSI(model.View())
 	if !strings.Contains(view, wantErr.Error()) {
 		t.Errorf("expected failed target 0 error %q visible in split view, got:\n%s", wantErr.Error(), view)
 	}
@@ -171,7 +171,7 @@ func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 	if model.models[1].cycles != 1 {
 		t.Errorf("expected healthy target 1 cycles=1, got %d", model.models[1].cycles)
 	}
-	view = model.View()
+	view = StripANSI(model.View())
 	if !strings.Contains(view, wantErr.Error()) || !strings.Contains(view, "192.0.2.2") {
 		t.Errorf("expected target 0 error and healthy target 1 data both visible, got:\n%s", view)
 	}
@@ -185,8 +185,8 @@ func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 	if model.Completed() {
 		t.Error("expected completed=false when one target errored")
 	}
-	finalView := model.View()
-	if strings.Contains(finalView, "Press 'e' expand ECMP") {
+	finalView := StripANSI(model.View())
+	if strings.Contains(finalView, "p pause all") || strings.Contains(finalView, "q quit") {
 		t.Errorf("expected interactive footer omitted after all targets finish, got:\n%s", finalView)
 	}
 
@@ -199,8 +199,9 @@ func TestSplitMTRModel_QuitsWhenAllDone(t *testing.T) {
 	if !clean.Completed() {
 		t.Error("expected completed=true when all targets finish with nil error")
 	}
-	if strings.Contains(clean.View(), "Press 'e' expand ECMP") {
-		t.Errorf("expected interactive footer omitted on clean split completion, got:\n%s", clean.View())
+	cleanView := StripANSI(clean.View())
+	if strings.Contains(cleanView, "p pause all") || strings.Contains(cleanView, "q quit") {
+		t.Errorf("expected interactive footer omitted on clean split completion, got:\n%s", cleanView)
 	}
 }
 
@@ -228,7 +229,7 @@ func TestSplitMTR_SharedHopNamedInBothPanes(t *testing.T) {
 	if got := model.models[1].stats[1].PrimaryEnrichment().Hostname; got != "gw.shared" {
 		t.Errorf("pane 1 hostname = %q, want %q", got, "gw.shared")
 	}
-	view := model.View()
+	view := StripANSI(model.View())
 	if got := strings.Count(view, "gw.shared"); got != 2 {
 		t.Errorf("expected 'gw.shared' in both panes (2 occurrences), got %d:\n%s", got, view)
 	}
@@ -270,13 +271,16 @@ func TestSplitMTR_KeysChangeView(t *testing.T) {
 		Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.23"), RTT: 4 * time.Millisecond},
 	})
 
-	view := model.View()
+	view := StripANSI(model.View())
 	if !strings.Contains(view, "gw.example") || strings.Contains(view, "192.0.2.21") {
 		t.Errorf("default DNS view should show hostname and not IP, got:\n%s", view)
 	}
+	if !strings.Contains(view, "p pause all") {
+		t.Errorf("expected 'p pause all' in running split footer, got:\n%s", view)
+	}
 
 	model.HandleEvent(KeyEvent{Key: "n"})
-	view = model.View()
+	view = StripANSI(model.View())
 	if !strings.Contains(view, "192.0.2.21") || strings.Contains(view, "gw.example") {
 		t.Errorf("IP view after 'n' should show IP and not hostname, got:\n%s", view)
 	}
@@ -285,32 +289,186 @@ func TestSplitMTR_KeysChangeView(t *testing.T) {
 	if model.models[0].displayMode != DisplayModeBoth {
 		t.Errorf("expected DisplayModeBoth after second 'n', got %v", model.models[0].displayMode)
 	}
-	view = model.View()
-	if !strings.Contains(view, "[Both]") || !strings.Contains(view, "192.0.2.21 (") {
-		t.Errorf("Both view after second 'n' should show [Both] and IP with hostname prefix, got:\n%s", view)
+	view = StripANSI(model.View())
+	if !strings.Contains(view, "host:both") || !strings.Contains(view, "192.0.2.21 (") {
+		t.Errorf("Both view after second 'n' should show host:both and IP with hostname prefix, got:\n%s", view)
 	}
 
 	model.HandleEvent(KeyEvent{Key: "e"})
-	view = model.View()
+	view = StripANSI(model.View())
 	if !strings.Contains(view, "└─") || !strings.Contains(view, "192.0.2.22") {
 		t.Errorf("ECMP expanded view after 'e' should show sub-row for 192.0.2.22, got:\n%s", view)
 	}
 
 	model.HandleEvent(KeyEvent{Key: "e"})
-	view = model.View()
+	view = StripANSI(model.View())
 	if strings.Contains(view, "└─") || strings.Contains(view, "├─") {
 		t.Errorf("ECMP collapsed view after second 'e' should hide sub-rows, got:\n%s", view)
 	}
 
 	model.HandleEvent(KeyEvent{Key: "p"})
-	view = model.View()
-	if !strings.Contains(view, "PAUSED") {
-		t.Errorf("paused view after 'p' should show PAUSED, got:\n%s", view)
+	view = StripANSI(model.View())
+	if !strings.Contains(view, "paused") {
+		t.Errorf("paused view after 'p' should show paused, got:\n%s", view)
 	}
 
 	model.HandleEvent(KeyEvent{Key: "p"})
-	view = model.View()
-	if strings.Contains(view, "PAUSED") {
-		t.Errorf("resumed view after second 'p' should hide PAUSED, got:\n%s", view)
+	view = StripANSI(model.View())
+	if strings.Contains(view, "paused") {
+		t.Errorf("resumed view after second 'p' should hide paused, got:\n%s", view)
+	}
+}
+
+func TestSplitMTRModel_ExactDividerWidth_NoOverflow(t *testing.T) {
+	model := NewSplitMTRModelWithOptions(
+		[]string{"8.8.8.8", "1.1.1.1"},
+		[]string{"8.8.8.8", "1.1.1.1"},
+		MTROptions{Width: 108, NoColor: true},
+	)
+	longHost := "ae70-0.ncidf203.rbci.orange.net"
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe: ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("193.253.83.98"),
+			RTT:        3 * time.Millisecond,
+			Enrichment: hop.Enrichment{Hostname: longHost, ASN: 3215},
+		},
+	})
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 1,
+		Probe: ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("192.168.1.1"),
+			RTT:        1 * time.Millisecond,
+			Enrichment: hop.Enrichment{Hostname: "tokyo-東京-gateway.example.net"},
+		},
+	})
+
+	view := model.View()
+	if !strings.Contains(view, " │ ") {
+		t.Fatalf("expected side-by-side divider at width 108:\n%s", view)
+	}
+	// Host column must exceed legacy 15-char cap (16+ visible chars of longHost).
+	if !strings.Contains(view, "ae70-0.ncidf203.") {
+		t.Errorf("expected hostname longer than 15 chars without legacy 15-char cap:\n%s", view)
+	}
+	for i, line := range strings.Split(view, "\n") {
+		if w := DisplayWidth(line); w > 108 {
+			t.Errorf("line %d DisplayWidth = %d > 108: %q", i, w, line)
+		}
+	}
+}
+
+func TestSplitMTRModel_NarrowTerminal_FallsBackToStacked(t *testing.T) {
+	model := NewSplitMTRModelWithOptions(
+		[]string{"8.8.8.8", "1.1.1.1"},
+		[]string{"8.8.8.8", "1.1.1.1"},
+		MTROptions{Width: 80, NoColor: true},
+	)
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe: ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("192.0.2.1"),
+			RTT:        4 * time.Millisecond,
+			Enrichment: hop.Enrichment{Hostname: "router-alpha-long-hostname.example.net"},
+		},
+	})
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 1,
+		Probe: ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("198.51.100.1"),
+			RTT:        6 * time.Millisecond,
+			Enrichment: hop.Enrichment{Hostname: "router-beta-long-hostname.example.net"},
+		},
+	})
+
+	view := model.View()
+	if strings.Contains(view, " │ ") {
+		t.Errorf("expected stacked layout with no side-by-side divider at width 80:\n%s", view)
+	}
+	if !strings.Contains(view, "8.8.8.8") || !strings.Contains(view, "1.1.1.1") {
+		t.Errorf("stacked layout missing targets:\n%s", view)
+	}
+	for i, line := range strings.Split(view, "\n") {
+		if w := DisplayWidth(line); w > 80 {
+			t.Errorf("stacked line %d DisplayWidth = %d > 80: %q", i, w, line)
+		}
+	}
+}
+
+func TestSplitMTRModel_RendersSemanticColorsAndTags(t *testing.T) {
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
+
+	model := NewSplitMTRModelWithOptions(
+		[]string{"alpha.example", "beta.example"},
+		[]string{"192.0.2.10", "198.51.100.10"},
+		MTROptions{Width: 120},
+	)
+	// Pane 0: RL?, NAT, MTU, MPLS
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 4 * time.Millisecond},
+	})
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe:       ProbeResultMsg{TTL: 1, Timeout: true},
+	})
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe:       ProbeResultMsg{TTL: 2, IP: net.ParseIP("192.0.2.2"), RTT: 5 * time.Millisecond, NAT: true},
+	})
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe:       ProbeResultMsg{TTL: 3, IP: net.ParseIP("192.0.2.3"), RTT: 60 * time.Millisecond, MTU: 1400},
+	})
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe: ProbeResultMsg{
+			TTL:  4,
+			IP:   net.ParseIP("192.0.2.10"),
+			RTT:  180 * time.Millisecond,
+			MPLS: []hop.MPLSLabel{{Label: 100, S: true}},
+		},
+	})
+	model.HandleEvent(MultiCycleCompleteMsg{TargetIndex: 0, Cycle: 2, Reached: true})
+
+	// Pane 1: ECMP and AS<n>
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 1,
+		Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("198.51.100.1"), RTT: 3 * time.Millisecond},
+	})
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 1,
+		Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("198.51.100.2"), RTT: 4 * time.Millisecond},
+	})
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 1,
+		Probe: ProbeResultMsg{
+			TTL:        2,
+			IP:         net.ParseIP("198.51.100.10"),
+			RTT:        8 * time.Millisecond,
+			Enrichment: hop.Enrichment{ASN: 13335, Hostname: "one.one.one.one"},
+		},
+	})
+
+	colored := model.View()
+	if !strings.Contains(colored, "\x1b[") {
+		t.Fatalf("expected ANSI sequences when colors enabled:\n%q", colored)
+	}
+	plain := StripANSI(colored)
+	for _, tag := range []string{"RL?", "NAT", "MTU 1400", "MPLS", "ECMP×2", "AS13335"} {
+		if !strings.Contains(plain, tag) {
+			t.Errorf("expected tag %q in split view:\n%s", tag, plain)
+		}
+	}
+
+	DisableColors()
+	if noColor := model.View(); strings.Contains(noColor, "\x1b[") {
+		t.Errorf("expected zero ANSI after DisableColors:\n%q", noColor)
 	}
 }
