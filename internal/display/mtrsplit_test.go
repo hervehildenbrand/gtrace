@@ -472,3 +472,88 @@ func TestSplitMTRModel_RendersSemanticColorsAndTags(t *testing.T) {
 		t.Errorf("expected zero ANSI after DisableColors:\n%q", noColor)
 	}
 }
+
+func TestSplitMTRModel_CleanCompletion_ShowsDoneBadge(t *testing.T) {
+	model := NewSplitMTRModelWithOptions(
+		[]string{"8.8.8.8", "1.1.1.1"},
+		[]string{"8.8.8.8", "1.1.1.1"},
+		MTROptions{Width: 108, NoColor: true},
+	)
+	model.HandleEvent(RunDoneMsg{TargetIndex: 0, Err: nil})
+	mid := model.View()
+	if !strings.Contains(mid, "✓ done") {
+		t.Errorf("completed pane 0 should show '✓ done', got:\n%s", mid)
+	}
+	if strings.Contains(mid, "■ stopped") {
+		t.Errorf("cleanly completed pane 0 must not show '■ stopped', got:\n%s", mid)
+	}
+
+	model.HandleEvent(RunDoneMsg{TargetIndex: 1, Err: nil})
+	final := model.View()
+	if got := strings.Count(final, "✓ done"); got != 2 {
+		t.Errorf("expected 2 '✓ done' badges on clean split completion, got %d:\n%s", got, final)
+	}
+	if strings.Contains(final, "■ stopped") {
+		t.Errorf("cleanly completed split panes must not show '■ stopped':\n%s", final)
+	}
+}
+
+func TestSplitMTRModel_CompactTag_PreservesBlackholeRedAndBang(t *testing.T) {
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
+
+	// width=100 -> paneWidth = (100-3)/2 = 48 -> tagW = 7 (< len("MTU 1400!")).
+	model := NewSplitMTRModelWithOptions(
+		[]string{"alpha.example", "beta.example"},
+		[]string{"192.0.2.10", "198.51.100.10"},
+		MTROptions{Width: 100},
+	)
+	model.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe: ProbeResultMsg{
+			TTL:          1,
+			IP:           net.ParseIP("192.0.2.1"),
+			RTT:          5 * time.Millisecond,
+			MTU:          1400,
+			MTUBlackhole: true,
+		},
+	})
+
+	view := model.View()
+	if !strings.Contains(view, "\x1b[31m1400!\x1b[0m") {
+		t.Errorf("expected compact red blackhole tag '\\x1b[31m1400!\\x1b[0m' at width 100, got:\n%q", view)
+	}
+	for i, line := range strings.Split(view, "\n") {
+		if w := DisplayWidth(line); w > 100 {
+			t.Errorf("line %d DisplayWidth = %d > 100: %q", i, w, StripANSI(line))
+		}
+	}
+}
+
+func TestSplitMTRModel_ResizeEvent_SwitchesStackedAndSideBySide(t *testing.T) {
+	model := NewSplitMTRModelWithOptions(
+		[]string{"8.8.8.8", "1.1.1.1"},
+		[]string{"8.8.8.8", "1.1.1.1"},
+		MTROptions{Width: 108, NoColor: true},
+	)
+	if !strings.Contains(model.View(), " │ ") {
+		t.Fatal("expected side-by-side at initial width 108")
+	}
+
+	model.HandleEvent(ResizeEvent{Width: 80, Height: 24})
+	stacked := model.View()
+	if strings.Contains(stacked, " │ ") {
+		t.Errorf("expected stacked layout after ResizeEvent(80,24):\n%s", stacked)
+	}
+	for i, line := range strings.Split(stacked, "\n") {
+		if w := DisplayWidth(line); w > 80 {
+			t.Errorf("stacked line %d DisplayWidth = %d > 80: %q", i, w, line)
+		}
+	}
+
+	model.HandleEvent(ResizeEvent{Width: 108, Height: 24})
+	if !strings.Contains(model.View(), " │ ") {
+		t.Errorf("expected side-by-side restored after ResizeEvent(108,24):\n%s", model.View())
+	}
+}

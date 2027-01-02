@@ -229,8 +229,12 @@ func displayDNSResult(cmd *cobra.Command, pr *globalping.DNSProbeResult, traceMo
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, p.Dim(fmt.Sprintf("  %-30s %5s  %-4s %-5s %s", "Name", "TTL", "Cls", "Type", "Value")))
 		for _, a := range r.Answers {
+			name := a.Name
+			if w := display.DisplayWidth(name); w < 30 {
+				name += strings.Repeat(" ", 30-w)
+			}
 			fmt.Fprintf(w, "  %s %s  %s %s %s\n",
-				display.FitText(a.Name, 30),
+				name,
 				p.Dim(fmt.Sprintf("%5d", a.TTL)),
 				p.Dim(fmt.Sprintf("%-4s", a.Class)),
 				p.Cyan(fmt.Sprintf("%-5s", a.Type)),

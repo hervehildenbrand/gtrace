@@ -318,6 +318,12 @@ func (m *MTRModel) paletteLocked() Palette {
 	return DefaultPalette()
 }
 
+func (m *MTRModel) colorsEnabled() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.paletteLocked().Enabled
+}
+
 func (m *MTRModel) effectiveWidthLocked() int {
 	w := m.width
 	if w <= 0 {

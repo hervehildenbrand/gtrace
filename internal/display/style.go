@@ -160,15 +160,19 @@ func (p Palette) StyleLoss(loss float64, rateLimited, allTimeout bool, s string)
 
 // StyleTag colors diagnostic chips consistently across renderers.
 func (p Palette) StyleTag(tag string) string {
+	return p.styleTagAs(tag, tag)
+}
+
+func (p Palette) styleTagAs(rawTag, displayText string) string {
 	switch {
-	case strings.HasPrefix(tag, "MPLS"):
-		return p.Magenta(tag)
-	case tag == "NAT" || strings.HasPrefix(tag, "!") || strings.HasPrefix(tag, "[!") || strings.HasSuffix(tag, "!") || strings.Contains(tag, "blackhole"):
-		return p.Red(tag)
-	case strings.HasPrefix(tag, "ECMP") || tag == "RL?" || tag == "FLAP" || tag == "^TTL":
-		return p.Yellow(tag)
+	case strings.HasPrefix(rawTag, "MPLS"):
+		return p.Magenta(displayText)
+	case rawTag == "NAT" || strings.HasPrefix(rawTag, "!") || strings.HasPrefix(rawTag, "[!") || strings.HasSuffix(rawTag, "!") || strings.Contains(rawTag, "blackhole"):
+		return p.Red(displayText)
+	case strings.HasPrefix(rawTag, "ECMP") || rawTag == "RL?" || rawTag == "FLAP" || rawTag == "^TTL":
+		return p.Yellow(displayText)
 	default:
-		return p.Dim(tag)
+		return p.Dim(displayText)
 	}
 }
 

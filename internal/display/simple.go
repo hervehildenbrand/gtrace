@@ -37,7 +37,7 @@ func NewSimpleRenderer() *SimpleRenderer {
 // from w, NO_COLOR, TERM, and noColor.
 func NewStyledSimpleRenderer(w io.Writer, noColor bool) *SimpleRenderer {
 	tw := TermWidth(w)
-	if tw < defaultSimpleWidth {
+	if tw > defaultSimpleWidth {
 		tw = defaultSimpleWidth
 	}
 	return &SimpleRenderer{

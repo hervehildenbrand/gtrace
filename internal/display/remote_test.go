@@ -107,3 +107,31 @@ func TestRemoteMTRRenderer_RenderProbe_LegacyResolversAndNotReached(t *testing.T
 		}
 	}
 }
+
+func TestRemoteMTRRenderer_80ColWidth_DoesNotWrap(t *testing.T) {
+	pr := &globalping.MTRProbeResult{
+		Probe: globalping.ProbeInfo{City: "Paris", Country: "FR", Network: "OVH SAS", ASN: 16276},
+		Result: globalping.MTRResult{
+			ResolvedAddress: "8.8.8.8",
+			Hops: []globalping.MTRHop{
+				{
+					ResolvedAddress:  "8.8.8.8",
+					ResolvedHostname: "very-long-hostname-for-eighty-col-check.example.net",
+					ASN:              []uint32{15169},
+					Stats:            globalping.MTRStats{Total: 3, Rcv: 3, Loss: 0, Min: 1.0, Avg: 2.0, Max: 3.0},
+				},
+			},
+		},
+	}
+	tr := pr.ToTraceResult("dns.google")
+
+	var buf bytes.Buffer
+	// Non-TTY buffer has TermWidth == 80; every line must stay <= 80 cols.
+	r := NewRemoteMTRRenderer(&buf, true)
+	r.RenderProbe("dns.google", pr, tr)
+	for i, line := range strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n") {
+		if w := DisplayWidth(line); w > 80 {
+			t.Errorf("line %d DisplayWidth = %d > 80: %q", i, w, line)
+		}
+	}
+}

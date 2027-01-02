@@ -340,3 +340,131 @@ func TestRunLive_PropagatesQuitKeyAndResize(t *testing.T) {
 		t.Errorf("RunLive output = %q, want %q", got, "final-quit\n")
 	}
 }
+
+func TestInlineRenderer_NoColorEnvAndDumbTerm_EmitsNoANSIOnTallFrames(t *testing.T) {
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
+
+	tallFrame := strings.Join([]string{"l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"}, "\n")
+
+	t.Run("NO_COLOR=1 suppresses dim overflow indicator", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "1")
+		t.Setenv("TERM", "xterm-256color")
+		var buf bytes.Buffer
+		r := NewInlineRenderer(&buf, true)
+		if err := r.Render(tallFrame, 40, 5); err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		if strings.Contains(buf.String(), "\x1b[2m") {
+			t.Errorf("NO_COLOR=1 emitted SGR dim escape on tall frame: %q", buf.String())
+		}
+		if !strings.Contains(buf.String(), "… +5 more") {
+			t.Errorf("expected overflow indicator, got %q", buf.String())
+		}
+	})
+
+	t.Run("explicit color disabled suppresses dim overflow indicator", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		t.Setenv("TERM", "xterm-256color")
+		var buf bytes.Buffer
+		r := NewInlineRenderer(&buf, true)
+		r.SetColorEnabled(false)
+		if err := r.Render(tallFrame, 40, 5); err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		if strings.Contains(buf.String(), "\x1b[2m") {
+			t.Errorf("SetColorEnabled(false) emitted SGR dim escape on tall frame: %q", buf.String())
+		}
+	})
+
+	t.Run("isInteractiveTTY rejects TERM=dumb", func(t *testing.T) {
+		t.Setenv("TERM", "dumb")
+		if isInteractiveTerm(true) {
+			t.Error("isInteractiveTerm(true) with TERM=dumb = true, want false")
+		}
+	})
+}
+
+func TestRunLive_NonTTY_SkipsTTYKeyReader(t *testing.T) {
+	if shouldStartKeyReader(false, true) {
+		t.Error("shouldStartKeyReader(outTTY=false, inTTY=true) = true, want false (must not MakeRaw stdin when stdout is piped)")
+	}
+	if !shouldStartKeyReader(true, true) {
+		t.Error("shouldStartKeyReader(outTTY=true, inTTY=true) = false, want true")
+	}
+	if !shouldStartKeyReader(false, false) {
+		t.Error("shouldStartKeyReader(outTTY=false, inTTY=false) = false, want true (non-TTY test pipes allowed)")
+	}
+}
+
+func TestRunLive_ClosedStdinAndDevNull_ExitsCleanly(t *testing.T) {
+	t.Run("closed file stdin", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		_ = pw.Close()
+		_ = pr.Close() // deliberately closed before RunLive
+
+		events := make(chan Event, 1)
+		events <- RunDoneMsg{Err: nil}
+		var out bytes.Buffer
+		if err := RunLive(&out, pr, &fakeLiveView{}, events); err != nil {
+			t.Fatalf("RunLive with closed stdin returned error: %v", err)
+		}
+		if out.String() != "final-done\n" {
+			t.Errorf("output = %q, want %q", out.String(), "final-done\n")
+		}
+	})
+
+	t.Run("dev null stdin", func(t *testing.T) {
+		devNull, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatalf("open %s: %v", os.DevNull, err)
+		}
+		t.Cleanup(func() { _ = devNull.Close() })
+
+		events := make(chan Event, 1)
+		events <- RunDoneMsg{Err: nil}
+		var out bytes.Buffer
+		if err := RunLive(&out, devNull, &fakeLiveView{}, events); err != nil {
+			t.Fatalf("RunLive with /dev/null stdin returned error: %v", err)
+		}
+		if out.String() != "final-done\n" {
+			t.Errorf("output = %q, want %q", out.String(), "final-done\n")
+		}
+	})
+}
+
+func TestRunMTR_NonTTY_PreservesStandardColumnsAndNotes(t *testing.T) {
+	events := make(chan Event, 4)
+	events <- ProbeResultMsg{
+		TTL:          1,
+		IP:           []byte{192, 0, 2, 1},
+		RTT:          5 * time.Millisecond,
+		MTU:          1400,
+		MTUBlackhole: true,
+		NAT:          true,
+	}
+	events <- CycleCompleteMsg{Cycle: 1, Reached: true}
+	events <- RunDoneMsg{TargetIndex: 0, Err: nil}
+
+	var out bytes.Buffer
+	opts := MTROptions{
+		DiscoverMTU: true,
+		DetectNAT:   true,
+	}
+	if err := RunMTR(&out, nil, "example.com", "192.0.2.1", opts, events, nil); err != nil {
+		t.Fatalf("RunMTR: %v", err)
+	}
+	got := out.String()
+	if strings.Contains(got, "\x1b[") {
+		t.Errorf("non-TTY RunMTR emitted ANSI: %q", got)
+	}
+	for _, want := range []string{"ASN", "Best", "Wrst", "StDv", "Notes", "NAT", "MTU 1400!"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("non-TTY RunMTR dropped %q (likely forced into narrow 80-col tier):\n%s", want, got)
+		}
+	}
+}

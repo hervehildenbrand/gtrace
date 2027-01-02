@@ -152,6 +152,7 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 			wasRunning = m.models[msg.TargetIndex].running
 			m.models[msg.TargetIndex].running = false
 			m.models[msg.TargetIndex].err = msg.Err
+			m.models[msg.TargetIndex].completed = wasRunning && msg.Err == nil
 			m.models[msg.TargetIndex].mu.Unlock()
 		}
 		allDone := true
@@ -198,6 +199,10 @@ func (m *SplitMTRModel) palette() Palette {
 		return NewPalette(false)
 	}
 	return DefaultPalette()
+}
+
+func (m *SplitMTRModel) colorsEnabled() bool {
+	return m.palette().Enabled
 }
 
 func padRightANSI(s string, width int) string {
@@ -294,7 +299,7 @@ func (m *SplitMTRModel) View() string {
 	return strings.Join(outLines, "\n")
 }
 
-func splitHopTag(stats *HopStats) string {
+func splitHopTag(stats *HopStats, maxWidth int) string {
 	switch {
 	case stats.RateLimited:
 		return "RL?"
@@ -302,7 +307,11 @@ func splitHopTag(stats *HopStats) string {
 		return "NAT"
 	case stats.MTU > 0:
 		if stats.MTUBlackhole {
-			return fmt.Sprintf("MTU %d!", stats.MTU)
+			full := fmt.Sprintf("MTU %d!", stats.MTU)
+			if maxWidth > 0 && DisplayWidth(full) > maxWidth {
+				return fmt.Sprintf("%d!", stats.MTU)
+			}
+			return full
 		}
 		return fmt.Sprintf("MTU %d", stats.MTU)
 	case len(stats.MPLS) > 0:
@@ -423,10 +432,10 @@ func (m *SplitMTRModel) formatPaneRowLocked(p Palette, model *MTRModel, stats *H
 
 	row := fmt.Sprintf("%s %s %s %s %s", ttlCell, hostCell, lossCell, avgCell, lastCell)
 	if tagW > 0 {
-		tag := splitHopTag(stats)
+		tag := splitHopTag(stats, tagW)
 		if tag != "" {
 			fittedTag := strings.TrimRight(FitTextEllipsis(tag, tagW), " ")
-			row += " " + p.StyleTag(fittedTag)
+			row += " " + p.styleTagAs(tag, fittedTag)
 		}
 	}
 	return row

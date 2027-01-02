@@ -101,8 +101,8 @@ Examples:
 			}
 
 			width := display.TermWidth(w)
-			if width < 85 {
-				width = 85
+			if width > 100 {
+				width = 100
 			}
 			countLabel := fmt.Sprintf("%d probes", len(probes))
 			if len(probes) == 1 {

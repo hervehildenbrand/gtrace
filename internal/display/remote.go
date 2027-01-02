@@ -24,7 +24,7 @@ type RemoteMTRRenderer struct {
 // NewRemoteMTRRenderer creates a RemoteMTRRenderer with auto-detected ANSI styling.
 func NewRemoteMTRRenderer(w io.Writer, noColor bool) *RemoteMTRRenderer {
 	tw := TermWidth(w)
-	if tw < defaultRemoteMTRWidth {
+	if tw > defaultRemoteMTRWidth {
 		tw = defaultRemoteMTRWidth
 	}
 	return &RemoteMTRRenderer{

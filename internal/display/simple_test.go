@@ -343,3 +343,17 @@ func TestSimpleRenderer_StyledHeaderHopSummary(t *testing.T) {
 		t.Errorf("disabled palette emitted ANSI: %q", plain.String())
 	}
 }
+
+func TestSimpleRenderer_80ColWidth_DoesNotWrapRule(t *testing.T) {
+	var buf bytes.Buffer
+	// Non-TTY buffer has TermWidth == 80; rule must not exceed 80 cols.
+	r := NewStyledSimpleRenderer(&buf, true)
+	r.RenderHeader(&buf, "8.8.8.8", "8.8.8.8", "icmp", 30)
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected header + rule lines, got %q", buf.String())
+	}
+	if w := DisplayWidth(lines[1]); w > 80 {
+		t.Errorf("simple header rule DisplayWidth = %d, want <= 80: %q", w, lines[1])
+	}
+}

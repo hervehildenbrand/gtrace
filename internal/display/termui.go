@@ -43,10 +43,12 @@ type LiveView interface {
 // InlineRenderer redraws multi-line frames in place on a TTY without using the
 // alternate screen buffer, and writes only the final frame on non-TTY outputs.
 type InlineRenderer struct {
-	w            io.Writer
-	isTTY        bool
-	prevLines    int
-	cursorHidden bool
+	w             io.Writer
+	isTTY         bool
+	colorEnabled  bool
+	colorExplicit bool
+	prevLines     int
+	cursorHidden  bool
 }
 
 // NewInlineRenderer creates an InlineRenderer targeting w.
@@ -55,6 +57,19 @@ func NewInlineRenderer(w io.Writer, isTTY bool) *InlineRenderer {
 		w:     w,
 		isTTY: isTTY,
 	}
+}
+
+// SetColorEnabled overrides ANSI color styling inside InlineRenderer (such as the overflow indicator).
+func (r *InlineRenderer) SetColorEnabled(enabled bool) {
+	r.colorEnabled = enabled
+	r.colorExplicit = true
+}
+
+func (r *InlineRenderer) overflowPalette() Palette {
+	if r.colorExplicit {
+		return NewPalette(r.isTTY && r.colorEnabled && ColorsEnabled())
+	}
+	return NewPalette(r.isTTY && ColorsEnabled() && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb")
 }
 
 func clipANSILine(s string, maxWidth int) string {
@@ -134,7 +149,7 @@ func (r *InlineRenderer) Render(frame string, width, height int) error {
 	if !r.isTTY {
 		return nil
 	}
-	lines := clipFrame(frame, width, height, NewPalette(ColorsEnabled()))
+	lines := clipFrame(frame, width, height, r.overflowPalette())
 	var buf bytes.Buffer
 	if !r.cursorHidden {
 		buf.WriteString("\x1b[?25l")
@@ -163,7 +178,7 @@ func (r *InlineRenderer) Finish(finalFrame string, width, height int) error {
 		return err
 	}
 
-	lines := clipFrame(finalFrame, width, height, NewPalette(ColorsEnabled()))
+	lines := clipFrame(finalFrame, width, height, r.overflowPalette())
 	var buf bytes.Buffer
 	if r.prevLines > 1 {
 		fmt.Fprintf(&buf, "\x1b[%dA\r\x1b[J", r.prevLines-1)
@@ -300,17 +315,31 @@ func startKeyReader(in *os.File) (<-chan KeyEvent, func()) {
 	return keyCh, stop
 }
 
+func isInteractiveTerm(outIsTTY bool) bool {
+	return outIsTTY && os.Getenv("TERM") != "dumb"
+}
+
+func shouldStartKeyReader(outTTY, inTTY bool) bool {
+	return outTTY || !inTTY
+}
+
 // RunLive drives an interactive LiveView inline on out until view signals quit,
 // completes, or events closes.
 func RunLive(out io.Writer, in *os.File, view LiveView, events <-chan Event) error {
-	isTTY := false
+	outIsTTY := false
 	if f, ok := out.(interface{ Fd() uintptr }); ok {
-		isTTY = term.IsTerminal(int(f.Fd()))
+		outIsTTY = term.IsTerminal(int(f.Fd()))
 	}
+	isTTY := isInteractiveTerm(outIsTTY)
 
 	renderer := NewInlineRenderer(out, isTTY)
+	if ca, ok := view.(interface{ colorsEnabled() bool }); ok && !ca.colorsEnabled() {
+		renderer.SetColorEnabled(false)
+	}
 	width, height := TermSize(out)
-	view.HandleEvent(ResizeEvent{Width: width, Height: height})
+	if isTTY {
+		view.HandleEvent(ResizeEvent{Width: width, Height: height})
+	}
 
 	var winchCh chan os.Signal
 	if isTTY {
@@ -319,7 +348,15 @@ func RunLive(out io.Writer, in *os.File, view LiveView, events <-chan Event) err
 		defer signal.Stop(winchCh)
 	}
 
-	keyCh, stopKeys := startKeyReader(in)
+	keyIn := in
+	if in != nil {
+		if _, err := in.Stat(); err != nil {
+			keyIn = nil
+		} else if !shouldStartKeyReader(isTTY, term.IsTerminal(int(in.Fd()))) {
+			keyIn = nil
+		}
+	}
+	keyCh, stopKeys := startKeyReader(keyIn)
 	defer stopKeys()
 
 	if isTTY {

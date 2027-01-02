@@ -2027,3 +2027,70 @@ func TestRunGlobalPingMTR_UsesUnifiedGtraceHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestDisplayDNSResult_PreservesLongOwnerName(t *testing.T) {
+	cmd := NewDNSCmd()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+
+	longOwner := "selector1._domainkey.example.com"
+	displayDNSResult(cmd, &globalping.DNSProbeResult{
+		Probe: globalping.ProbeInfo{City: "Paris", Country: "FR"},
+		Result: globalping.DNSResult{
+			Status:         "finished",
+			StatusCode:     0,
+			StatusCodeName: "NOERROR",
+			Answers: []globalping.DNSAnswer{
+				{Name: longOwner, TTL: 300, Class: "IN", Type: "TXT", Value: "v=DKIM1; k=rsa"},
+			},
+		},
+	}, false)
+
+	out := buf.String()
+	if !strings.Contains(out, longOwner) {
+		t.Errorf("long DNS owner name %q was truncated:\n%s", longOwner, out)
+	}
+}
+
+func TestProbesCmd_80ColRule_DoesNotExceedWidth(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]globalping.Probe{
+			{
+				Location: globalping.ProbeLocation{
+					City:    "Paris",
+					Country: "FR",
+					ASN:     16276,
+					Network: "OVH SAS",
+				},
+				Tags: []string{"datacenter-network"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	orig := newGlobalPingClient
+	newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
+		c := globalping.NewClient(apiKey)
+		c.SetBaseURL(srv.URL)
+		return c
+	}
+	defer func() { newGlobalPingClient = orig }()
+
+	cmd := NewProbesCmd()
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cmd.SetArgs([]string{"--no-color"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("probes failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected header + rule lines, got %q", buf.String())
+	}
+	if w := display.DisplayWidth(lines[1]); w > 80 {
+		t.Errorf("probes header rule DisplayWidth = %d, want <= 80: %q", w, lines[1])
+	}
+}
