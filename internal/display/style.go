@@ -23,6 +23,11 @@ var sourceANSICodes = []string{"36", "33", "35", "32", "34", "31"}
 
 var colorDisabled atomic.Bool
 
+// DisableColors disables ANSI color output across display renderers.
+func DisableColors() {
+	SetColorsEnabled(false)
+}
+
 // SetColorsEnabled sets the process-wide color enablement flag.
 func SetColorsEnabled(enabled bool) {
 	colorDisabled.Store(!enabled)
@@ -158,7 +163,7 @@ func (p Palette) StyleTag(tag string) string {
 	switch {
 	case strings.HasPrefix(tag, "MPLS"):
 		return p.Magenta(tag)
-	case tag == "NAT" || strings.HasSuffix(tag, "!") || strings.Contains(tag, "blackhole"):
+	case tag == "NAT" || strings.HasPrefix(tag, "!") || strings.HasSuffix(tag, "!") || strings.Contains(tag, "blackhole"):
 		return p.Red(tag)
 	case strings.HasPrefix(tag, "ECMP") || tag == "RL?" || tag == "FLAP" || tag == "^TTL":
 		return p.Yellow(tag)

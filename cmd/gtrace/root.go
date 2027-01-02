@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
@@ -611,7 +610,7 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 	ct.Paused = &paused
 
 	mtrCtx, cancel := context.WithCancel(ctx)
-	events := make(chan tea.Msg, 128)
+	events := make(chan display.Event, 128)
 	tuiDone := make(chan struct{})
 	tracerDone := make(chan struct{})
 
@@ -655,17 +654,23 @@ func runLocalTraceMTR(ctx context.Context, cmd *cobra.Command, cfg *Config, enri
 		}
 	}()
 
-	// Run MTR TUI (blocks until user quits or tracer completes/errors)
-	finalView, err := display.RunMTR(cfg.Target, targetIP.String(), events, &paused)
+	mtrOpts := display.MTROptions{
+		Protocol:    cfg.Protocol,
+		Port:        cfg.Port,
+		DiscoverMTU: cfg.DiscoverMTU,
+		DetectNAT:   cfg.DetectNAT,
+		ECMPFlows:   cfg.ECMPFlows,
+		NoColor:     cfg.NoColor,
+	}
+
+	// Run MTR inline UI (blocks until user quits or tracer completes/errors)
+	err = display.RunMTR(cmd.OutOrStdout(), os.Stdin, cfg.Target, targetIP.String(), mtrOpts, events, &paused)
 	close(tuiDone)
 	cancel()
 	<-tracerDone
 
 	if err != nil {
 		return nil, err
-	}
-	if finalView != "" {
-		fmt.Fprintln(cmd.OutOrStdout(), finalView)
 	}
 
 	// Return nil result for MTR mode (no single trace result)
@@ -718,7 +723,7 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 
 	// Single ordered event channel and shared pause flag
 	mtrCtx, cancel := context.WithCancel(ctx)
-	events := make(chan tea.Msg, 128)
+	events := make(chan display.Event, 128)
 	tuiDone := make(chan struct{})
 	tracerDone := make(chan struct{})
 	var paused atomic.Bool
@@ -792,17 +797,23 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 		}
 	}()
 
-	// Run split-pane TUI
-	finalView, err := display.RunSplitMTR(targetNames, targetIPStrs, events, &paused)
+	mtrOpts := display.MTROptions{
+		Protocol:    cfg.Protocol,
+		Port:        cfg.Port,
+		DiscoverMTU: cfg.DiscoverMTU,
+		DetectNAT:   cfg.DetectNAT,
+		ECMPFlows:   cfg.ECMPFlows,
+		NoColor:     cfg.NoColor,
+	}
+
+	// Run split-pane inline UI
+	err = display.RunSplitMTR(cmd.OutOrStdout(), os.Stdin, targetNames, targetIPStrs, mtrOpts, events, &paused)
 	close(tuiDone)
 	cancel()
 	<-tracerDone
 
 	if err != nil {
 		return nil, err
-	}
-	if finalView != "" {
-		fmt.Fprintln(cmd.OutOrStdout(), finalView)
 	}
 
 	return nil, nil

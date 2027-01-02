@@ -9,10 +9,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
-	"github.com/muesli/termenv"
 )
 
 func TestNewMTRModel(t *testing.T) {
@@ -39,21 +36,18 @@ func TestMTRModel_ProbeResultMsg_NewHop(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 	ip := net.ParseIP("192.168.1.1")
 
-	msg := ProbeResultMsg{
+	model.HandleEvent(ProbeResultMsg{
 		TTL:     1,
 		IP:      ip,
 		RTT:     10 * time.Millisecond,
 		Timeout: false,
+	})
+
+	if len(model.stats) != 1 {
+		t.Fatalf("expected 1 stats entry, got %d", len(model.stats))
 	}
 
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
-
-	if len(m.stats) != 1 {
-		t.Fatalf("expected 1 stats entry, got %d", len(m.stats))
-	}
-
-	stats := m.stats[1]
+	stats := model.stats[1]
 	if stats == nil {
 		t.Fatal("expected stats for TTL 1")
 	}
@@ -68,15 +62,12 @@ func TestMTRModel_ProbeResultMsg_NewHop(t *testing.T) {
 func TestMTRModel_ProbeResultMsg_Timeout(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 
-	msg := ProbeResultMsg{
+	model.HandleEvent(ProbeResultMsg{
 		TTL:     1,
 		Timeout: true,
-	}
+	})
 
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
-
-	stats := m.stats[1]
+	stats := model.stats[1]
 	if stats.Sent != 1 {
 		t.Errorf("expected Sent 1, got %d", stats.Sent)
 	}
@@ -93,18 +84,15 @@ func TestMTRModel_ProbeResultMsg_WithMPLS(t *testing.T) {
 		{Label: 100, Exp: 0, S: true, TTL: 64},
 	}
 
-	msg := ProbeResultMsg{
+	model.HandleEvent(ProbeResultMsg{
 		TTL:     1,
 		IP:      ip,
 		RTT:     10 * time.Millisecond,
 		Timeout: false,
 		MPLS:    labels,
-	}
+	})
 
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
-
-	stats := m.stats[1]
+	stats := model.stats[1]
 	if len(stats.MPLS) != 1 {
 		t.Errorf("expected 1 MPLS label, got %d", len(stats.MPLS))
 	}
@@ -120,18 +108,15 @@ func TestMTRModel_ProbeResultMsg_WithEnrichment(t *testing.T) {
 		Hostname: "router.test.com",
 	}
 
-	msg := ProbeResultMsg{
+	model.HandleEvent(ProbeResultMsg{
 		TTL:        1,
 		IP:         ip,
 		RTT:        10 * time.Millisecond,
 		Timeout:    false,
 		Enrichment: enrichment,
-	}
+	})
 
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
-
-	stats := m.stats[1]
+	stats := model.stats[1]
 	if stats.Enrichment.ASN != 12345 {
 		t.Errorf("expected ASN 12345, got %d", stats.Enrichment.ASN)
 	}
@@ -140,24 +125,19 @@ func TestMTRModel_ProbeResultMsg_WithEnrichment(t *testing.T) {
 func TestMTRModel_CycleCompleteMsg(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 
-	msg := CycleCompleteMsg{Cycle: 1, Reached: true}
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
+	model.HandleEvent(CycleCompleteMsg{Cycle: 1, Reached: true})
 
-	if m.cycles != 1 {
-		t.Errorf("expected cycles 1, got %d", m.cycles)
+	if model.cycles != 1 {
+		t.Errorf("expected cycles 1, got %d", model.cycles)
 	}
 }
 
 func TestMTRModel_KeyMsg_Quit(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 
-	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}
-	_, cmd := model.Update(msg)
-
-	// Should return tea.Quit
-	if cmd == nil {
-		t.Error("expected tea.Quit command, got nil")
+	quit := model.HandleEvent(KeyEvent{Key: "q"})
+	if !quit {
+		t.Error("expected quit=true on 'q' key")
 	}
 }
 
@@ -166,22 +146,16 @@ func TestMTRModel_KeyMsg_Pause(t *testing.T) {
 	var paused atomic.Bool
 	model.pausedAtomic = &paused
 
-	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}}
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
-
-	if !m.paused {
+	model.HandleEvent(KeyEvent{Key: "p"})
+	if !model.paused {
 		t.Error("expected paused true after 'p' key")
 	}
 	if !paused.Load() {
 		t.Error("expected pausedAtomic true after 'p' key")
 	}
 
-	// Press again to unpause
-	newModel, _ = m.Update(msg)
-	m = newModel.(*MTRModel)
-
-	if m.paused {
+	model.HandleEvent(KeyEvent{Key: "p"})
+	if model.paused {
 		t.Error("expected paused false after second 'p' key")
 	}
 	if paused.Load() {
@@ -193,32 +167,21 @@ func TestMTRModel_KeyMsg_Reset(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 	ip := net.ParseIP("192.168.1.1")
 
-	// Add some data
-	probeMsg := ProbeResultMsg{TTL: 1, IP: ip, RTT: 10 * time.Millisecond}
-	newModel, _ := model.Update(probeMsg)
-	cycleMsg := CycleCompleteMsg{Cycle: 1, Reached: false}
-	newModel, _ = newModel.Update(cycleMsg)
-	m := newModel.(*MTRModel)
+	model.HandleEvent(ProbeResultMsg{TTL: 1, IP: ip, RTT: 10 * time.Millisecond})
+	model.HandleEvent(CycleCompleteMsg{Cycle: 1, Reached: false})
+	model.HandleEvent(KeyEvent{Key: "r"})
 
-	// Press 'r' to reset
-	resetMsg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}}
-	newModel, _ = m.Update(resetMsg)
-	m = newModel.(*MTRModel)
-
-	if m.cycles != 0 {
-		t.Errorf("expected cycles 0 after reset, got %d", m.cycles)
+	if model.cycles != 0 {
+		t.Errorf("expected cycles 0 after reset, got %d", model.cycles)
 	}
-	if len(m.stats) != 0 {
-		t.Errorf("expected empty stats after reset, got %d", len(m.stats))
+	if len(model.stats) != 0 {
+		t.Errorf("expected empty stats after reset, got %d", len(model.stats))
 	}
 }
 
 func TestMTRModel_View_Header(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
-
 	view := model.View()
-
-	// Check that view contains key elements
 	if len(view) == 0 {
 		t.Error("expected non-empty view")
 	}
@@ -228,21 +191,15 @@ func TestMTRModel_GetStats(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 	ip := net.ParseIP("192.168.1.1")
 
-	// Add probes for TTL 1, 2, 3
-	var m tea.Model = model
 	for ttl := 1; ttl <= 3; ttl++ {
-		msg := ProbeResultMsg{TTL: ttl, IP: ip, RTT: time.Duration(ttl) * 10 * time.Millisecond}
-		m, _ = m.Update(msg)
+		model.HandleEvent(ProbeResultMsg{TTL: ttl, IP: ip, RTT: time.Duration(ttl) * 10 * time.Millisecond})
 	}
 
-	mtr := m.(*MTRModel)
-	orderedStats := mtr.GetOrderedStats()
-
+	orderedStats := model.GetOrderedStats()
 	if len(orderedStats) != 3 {
 		t.Fatalf("expected 3 ordered stats, got %d", len(orderedStats))
 	}
 
-	// Should be ordered by TTL
 	for i, stats := range orderedStats {
 		expectedTTL := i + 1
 		if stats.TTL != expectedTTL {
@@ -255,99 +212,74 @@ func TestMTRModel_MaxTTL(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 	ip := net.ParseIP("192.168.1.1")
 
-	// Add probes for TTL 1, 5, 3 (out of order)
-	var m tea.Model = model
 	for _, ttl := range []int{1, 5, 3} {
-		msg := ProbeResultMsg{TTL: ttl, IP: ip, RTT: 10 * time.Millisecond}
-		m, _ = m.Update(msg)
+		model.HandleEvent(ProbeResultMsg{TTL: ttl, IP: ip, RTT: 10 * time.Millisecond})
 	}
 
-	mtr := m.(*MTRModel)
-	if mtr.maxTTL != 5 {
-		t.Errorf("expected maxTTL 5, got %d", mtr.maxTTL)
+	if model.maxTTL != 5 {
+		t.Errorf("expected maxTTL 5, got %d", model.maxTTL)
 	}
 }
 
 func TestMTRModel_KeyMsg_ToggleDisplayMode(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 
-	// Initial mode should be DisplayModeHostname
 	if model.displayMode != DisplayModeHostname {
 		t.Errorf("expected initial displayMode to be DisplayModeHostname, got %d", model.displayMode)
 	}
 
-	// Press 'n' to toggle to DisplayModeIP
-	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}}
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
-
-	if m.displayMode != DisplayModeIP {
-		t.Errorf("expected displayMode DisplayModeIP after first 'n', got %d", m.displayMode)
+	model.HandleEvent(KeyEvent{Key: "n"})
+	if model.displayMode != DisplayModeIP {
+		t.Errorf("expected displayMode DisplayModeIP after first 'n', got %d", model.displayMode)
 	}
 
-	// Press 'n' again to toggle to DisplayModeBoth
-	newModel, _ = m.Update(msg)
-	m = newModel.(*MTRModel)
-
-	if m.displayMode != DisplayModeBoth {
-		t.Errorf("expected displayMode DisplayModeBoth after second 'n', got %d", m.displayMode)
+	model.HandleEvent(KeyEvent{Key: "n"})
+	if model.displayMode != DisplayModeBoth {
+		t.Errorf("expected displayMode DisplayModeBoth after second 'n', got %d", model.displayMode)
 	}
 
-	// Press 'n' again to wrap back to DisplayModeHostname
-	newModel, _ = m.Update(msg)
-	m = newModel.(*MTRModel)
-
-	if m.displayMode != DisplayModeHostname {
-		t.Errorf("expected displayMode DisplayModeHostname after third 'n', got %d", m.displayMode)
+	model.HandleEvent(KeyEvent{Key: "n"})
+	if model.displayMode != DisplayModeHostname {
+		t.Errorf("expected displayMode DisplayModeHostname after third 'n', got %d", model.displayMode)
 	}
 }
 
 func TestMTRModel_IPv6Detection(t *testing.T) {
-	// IPv4 target
 	modelV4 := NewMTRModel("google.com", "8.8.8.8")
 	if modelV4.isIPv6 {
 		t.Error("expected isIPv6 false for IPv4 target")
 	}
-	if modelV4.getHostColumnWidth() != colHostIPv4 {
-		t.Errorf("expected column width %d for IPv4, got %d", colHostIPv4, modelV4.getHostColumnWidth())
+	if !strings.Contains(StripANSI(modelV4.View()), "IPv4") {
+		t.Errorf("expected IPv4 metadata in IPv4 view, got:\n%s", StripANSI(modelV4.View()))
 	}
 
-	// IPv6 target
 	modelV6 := NewMTRModel("google.com", "2001:4860:4860::8888")
 	if !modelV6.isIPv6 {
 		t.Error("expected isIPv6 true for IPv6 target")
 	}
-	if modelV6.getHostColumnWidth() != colHostIPv6 {
-		t.Errorf("expected column width %d for IPv6, got %d", colHostIPv6, modelV6.getHostColumnWidth())
+	if !strings.Contains(StripANSI(modelV6.View()), "IPv6") {
+		t.Errorf("expected IPv6 metadata in IPv6 view, got:\n%s", StripANSI(modelV6.View()))
 	}
 }
 
 func TestMTRModel_View_DisplayModeIndicator(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 
-	// DisplayModeHostname (default) should show [DNS]
-	view := model.View()
-	if !containsString(view, "[DNS]") {
-		t.Error("expected [DNS] indicator in view for DisplayModeHostname")
+	view := StripANSI(model.View())
+	if !containsString(view, "host:dns") {
+		t.Errorf("expected host:dns indicator in view for DisplayModeHostname, got:\n%s", view)
 	}
 
-	// Toggle to DisplayModeIP
-	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}}
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
-
-	view = m.View()
-	if !containsString(view, "[IP]") {
-		t.Error("expected [IP] indicator in view for DisplayModeIP")
+	model.HandleEvent(KeyEvent{Key: "n"})
+	view = StripANSI(model.View())
+	if !containsString(view, "host:ip") {
+		t.Errorf("expected host:ip indicator in view for DisplayModeIP, got:\n%s", view)
 	}
 
-	// Toggle to DisplayModeBoth
-	newModel, _ = m.Update(msg)
-	m = newModel.(*MTRModel)
-
-	view = m.View()
-	if !containsString(view, "[Both]") {
-		t.Error("expected [Both] indicator in view for DisplayModeBoth")
+	model.HandleEvent(KeyEvent{Key: "n"})
+	view = StripANSI(model.View())
+	if !containsString(view, "host:both") {
+		t.Errorf("expected host:both indicator in view for DisplayModeBoth, got:\n%s", view)
 	}
 }
 
@@ -355,8 +287,6 @@ func TestMTRModel_View_StdDevColumn(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 	ip := net.ParseIP("192.168.1.1")
 
-	// Add varied RTT probes to generate non-zero StdDev
-	var m tea.Model = model
 	rtts := []time.Duration{
 		10 * time.Millisecond,
 		20 * time.Millisecond,
@@ -365,41 +295,26 @@ func TestMTRModel_View_StdDevColumn(t *testing.T) {
 		25 * time.Millisecond,
 	}
 	for _, rtt := range rtts {
-		msg := ProbeResultMsg{TTL: 1, IP: ip, RTT: rtt}
-		m, _ = m.Update(msg)
+		model.HandleEvent(ProbeResultMsg{TTL: 1, IP: ip, RTT: rtt})
 	}
 
-	mtr := m.(*MTRModel)
-	view := mtr.View()
-
-	// Verify the header contains the StDev column
-	if !containsString(view, "StDev") {
-		t.Error("expected 'StDev' column header in MTR view")
+	view := StripANSI(model.View())
+	if !containsString(view, "StDv") {
+		t.Errorf("expected 'StDv' column header in MTR view, got:\n%s", view)
 	}
 
-	// Verify the stats row contains a non-zero StdDev value
-	stats := mtr.stats[1]
+	stats := model.stats[1]
 	if stats == nil {
 		t.Fatal("expected stats for TTL 1")
 	}
-	stdDev := stats.StdDev()
-	if stdDev == 0 {
+	if stats.StdDev() == 0 {
 		t.Error("expected non-zero StdDev for varied RTTs")
 	}
 }
 
 // containsString checks if a string contains a substring (helper for tests)
 func containsString(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > 0 && containsStringHelper(s, substr))
-}
-
-func containsStringHelper(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(s, substr)
 }
 
 func TestMTRModel_ECMP_Detection(t *testing.T) {
@@ -407,13 +322,10 @@ func TestMTRModel_ECMP_Detection(t *testing.T) {
 	ip1 := net.ParseIP("10.0.0.1")
 	ip2 := net.ParseIP("10.0.0.2")
 
-	// Two different IPs at the same TTL = ECMP
-	var m tea.Model = model
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 12 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 12 * time.Millisecond})
 
-	mtr := m.(*MTRModel)
-	stats := mtr.stats[2]
+	stats := model.stats[2]
 	if stats == nil {
 		t.Fatal("expected stats for TTL 2")
 	}
@@ -430,18 +342,12 @@ func TestMTRModel_ECMP_StatusBar(t *testing.T) {
 	ip1 := net.ParseIP("10.0.0.1")
 	ip2 := net.ParseIP("10.0.0.2")
 
-	var m tea.Model = model
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 12 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 12 * time.Millisecond})
 
-	mtr := m.(*MTRModel)
-	view := mtr.View()
-
-	if !containsString(view, "ECMP") {
-		t.Error("expected 'ECMP' in status bar when ECMP is detected")
-	}
-	if !containsString(view, "[ECMP:2]") {
-		t.Error("expected '[ECMP:2]' indicator in hop row")
+	view := StripANSI(model.View())
+	if !containsString(view, "ECMP×2") {
+		t.Errorf("expected 'ECMP×2' indicator in hop row, got:\n%s", view)
 	}
 }
 
@@ -449,44 +355,34 @@ func TestMTRModel_NoECMP_SingleIP(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 	ip := net.ParseIP("10.0.0.1")
 
-	var m tea.Model = model
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip, RTT: 10 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip, RTT: 12 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip, RTT: 10 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip, RTT: 12 * time.Millisecond})
 
-	mtr := m.(*MTRModel)
-	stats := mtr.stats[2]
+	stats := model.stats[2]
 	if stats.HasECMP() {
 		t.Error("expected HasECMP false for single IP")
 	}
 
-	view := mtr.View()
-	if containsString(view, "[ECMP") {
-		t.Error("expected no ECMP indicator for single IP")
+	view := StripANSI(model.View())
+	if containsString(view, "ECMP×") {
+		t.Errorf("expected no ECMP indicator for single IP, got:\n%s", view)
 	}
 }
 
 func TestMTRModel_KeyMsg_ToggleECMP(t *testing.T) {
 	model := NewMTRModel("google.com", "8.8.8.8")
 
-	// Initial state: showECMP should be false
 	if model.showECMP {
 		t.Error("expected showECMP false initially")
 	}
 
-	// Press 'e' to enable
-	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}}
-	newModel, _ := model.Update(msg)
-	m := newModel.(*MTRModel)
-
-	if !m.showECMP {
+	model.HandleEvent(KeyEvent{Key: "e"})
+	if !model.showECMP {
 		t.Error("expected showECMP true after first 'e' press")
 	}
 
-	// Press 'e' again to disable
-	newModel, _ = m.Update(msg)
-	m = newModel.(*MTRModel)
-
-	if m.showECMP {
+	model.HandleEvent(KeyEvent{Key: "e"})
+	if model.showECMP {
 		t.Error("expected showECMP false after second 'e' press")
 	}
 }
@@ -501,38 +397,27 @@ func TestMTRModel_ECMP_Expand_ShowsSubRows(t *testing.T) {
 	e2 := hop.Enrichment{ASN: 100, Hostname: "router2.example.com"}
 	e3 := hop.Enrichment{ASN: 200, Hostname: "router3.example.com"}
 
-	var m tea.Model = model
-	// ip1 ×3 (primary), ip2 ×2, ip3 ×1
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond, Enrichment: e1})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 11 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 12 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 15 * time.Millisecond, Enrichment: e2})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 16 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip3, RTT: 20 * time.Millisecond, Enrichment: e3})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond, Enrichment: e1})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 11 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 12 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 15 * time.Millisecond, Enrichment: e2})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 16 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip3, RTT: 20 * time.Millisecond, Enrichment: e3})
 
-	mtr := m.(*MTRModel)
+	model.HandleEvent(KeyEvent{Key: "e"})
+	view := StripANSI(model.View())
 
-	// Enable ECMP expand
-	mtr.mu.Lock()
-	mtr.showECMP = true
-	mtr.mu.Unlock()
-
-	view := mtr.View()
-
-	// Should contain tree connectors for sub-rows
 	if !containsString(view, "├─") {
-		t.Error("expected '├─' tree connector in expanded ECMP view")
+		t.Errorf("expected '├─' tree connector in expanded ECMP view, got:\n%s", view)
 	}
 	if !containsString(view, "└─") {
-		t.Error("expected '└─' tree connector in expanded ECMP view")
+		t.Errorf("expected '└─' tree connector in expanded ECMP view, got:\n%s", view)
 	}
-
-	// Should show secondary IPs (ip2 and ip3, not ip1 which is the primary on the main row)
 	if !containsString(view, "10.0.0.2") {
-		t.Error("expected secondary IP 10.0.0.2 in expanded ECMP view")
+		t.Errorf("expected secondary IP 10.0.0.2 in expanded ECMP view, got:\n%s", view)
 	}
 	if !containsString(view, "10.0.0.3") {
-		t.Error("expected secondary IP 10.0.0.3 in expanded ECMP view")
+		t.Errorf("expected secondary IP 10.0.0.3 in expanded ECMP view, got:\n%s", view)
 	}
 }
 
@@ -541,15 +426,10 @@ func TestMTRModel_ECMP_Expand_HiddenByDefault(t *testing.T) {
 	ip1 := net.ParseIP("10.0.0.1")
 	ip2 := net.ParseIP("10.0.0.2")
 
-	var m tea.Model = model
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 15 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 15 * time.Millisecond})
 
-	mtr := m.(*MTRModel)
-
-	// showECMP is false by default
-	view := mtr.View()
-
+	view := StripANSI(model.View())
 	if containsString(view, "├─") {
 		t.Error("expected no '├─' tree connector when ECMP expand is off")
 	}
@@ -566,16 +446,12 @@ func TestMTRModel_ECMP_WithEnrichment(t *testing.T) {
 	e1 := hop.Enrichment{ASN: 100, Hostname: "router1.example.com"}
 	e2 := hop.Enrichment{ASN: 200, Hostname: "router2.example.com"}
 
-	var m tea.Model = model
-	// ip1 seen 3 times, ip2 seen once — ip1 is primary
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond, Enrichment: e1})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 11 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 12 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 15 * time.Millisecond, Enrichment: e2})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 10 * time.Millisecond, Enrichment: e1})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 11 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip1, RTT: 12 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: ip2, RTT: 15 * time.Millisecond, Enrichment: e2})
 
-	mtr := m.(*MTRModel)
-	stats := mtr.stats[2]
-
+	stats := model.stats[2]
 	primary := stats.PrimaryIP()
 	if !primary.Equal(ip1) {
 		t.Errorf("expected primary IP %v, got %v", ip1, primary)
@@ -590,20 +466,15 @@ func TestMTRModel_RunDone_Quits(t *testing.T) {
 	model := NewMTRModel("example.com", "192.0.2.1")
 	wantErr := errors.New("tracer failed")
 
-	updated, cmd := model.Update(RunDoneMsg{TargetIndex: 0, Err: wantErr})
-	m := updated.(*MTRModel)
-
-	if cmd == nil {
-		t.Fatal("expected tea.Quit command on RunDoneMsg, got nil")
+	quit := model.HandleEvent(RunDoneMsg{TargetIndex: 0, Err: wantErr})
+	if !quit {
+		t.Fatal("expected quit=true on RunDoneMsg")
 	}
-	if cmd() != tea.Quit() {
-		t.Errorf("expected tea.Quit message from command")
-	}
-	if m.IsRunning() {
+	if model.IsRunning() {
 		t.Error("expected running to be false after RunDoneMsg")
 	}
-	if !errors.Is(m.err, wantErr) {
-		t.Errorf("expected stored error %v, got %v", wantErr, m.err)
+	if !errors.Is(model.Err(), wantErr) {
+		t.Errorf("expected stored error %v, got %v", wantErr, model.Err())
 	}
 }
 
@@ -611,35 +482,31 @@ func TestMTRModel_Reset_ResetsCycleCount(t *testing.T) {
 	model := NewMTRModel("example.com", "192.0.2.1")
 	ip := net.ParseIP("192.0.2.2")
 
-	var m tea.Model = model
 	for c := 1; c <= 5; c++ {
-		m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: ip, RTT: 10 * time.Millisecond})
-		m, _ = m.Update(CycleCompleteMsg{Cycle: c, Reached: true})
+		model.HandleEvent(ProbeResultMsg{TTL: 1, IP: ip, RTT: 10 * time.Millisecond})
+		model.HandleEvent(CycleCompleteMsg{Cycle: c, Reached: true})
 	}
-	if got := m.(*MTRModel).cycles; got != 5 {
+	if got := model.cycles; got != 5 {
 		t.Fatalf("expected cycles 5 before reset, got %d", got)
 	}
 
-	// Pause, press 'r' to reset, press 'r' again while paused, then resume.
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
-	if got := m.(*MTRModel).cycles; got != 0 {
+	model.HandleEvent(KeyEvent{Key: "p"})
+	model.HandleEvent(KeyEvent{Key: "r"})
+	if got := model.cycles; got != 0 {
 		t.Fatalf("expected cycles 0 after reset, got %d", got)
 	}
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	model.HandleEvent(KeyEvent{Key: "r"})
+	model.HandleEvent(KeyEvent{Key: "p"})
 
-	// Next tracer cycle (6) should display as 1, never snapping back to 6.
-	m, _ = m.Update(CycleCompleteMsg{Cycle: 6, Reached: true})
-	if got := m.(*MTRModel).cycles; got != 1 {
+	model.HandleEvent(CycleCompleteMsg{Cycle: 6, Reached: true})
+	if got := model.cycles; got != 1 {
 		t.Errorf("expected cycles 1 on next cycle after reset, got %d", got)
 	}
 }
 
 func TestMTRView_ShowsMTUAndNAT(t *testing.T) {
 	model := NewMTRModel("example.com", "192.0.2.10")
-	var m tea.Model = model
-	m, _ = m.Update(ProbeResultMsg{
+	model.HandleEvent(ProbeResultMsg{
 		TTL:          1,
 		IP:           net.ParseIP("192.0.2.1"),
 		RTT:          5 * time.Millisecond,
@@ -647,21 +514,21 @@ func TestMTRView_ShowsMTUAndNAT(t *testing.T) {
 		MTUBlackhole: true,
 		NAT:          true,
 	})
-	m, _ = m.Update(ProbeResultMsg{
+	model.HandleEvent(ProbeResultMsg{
 		TTL:     2,
 		Timeout: true,
 		MTU:     1492,
 	})
 
-	view := m.(*MTRModel).View()
-	if !containsString(view, "[MTU:1400!]") {
-		t.Errorf("expected [MTU:1400!] in view, got:\n%s", view)
+	view := StripANSI(model.View())
+	if !containsString(view, "MTU 1400!") {
+		t.Errorf("expected MTU 1400! in view, got:\n%s", view)
 	}
-	if !containsString(view, "[NAT]") {
-		t.Errorf("expected [NAT] in view, got:\n%s", view)
+	if !containsString(view, "NAT") {
+		t.Errorf("expected NAT in view, got:\n%s", view)
 	}
-	if !containsString(view, "[MTU:1492]") {
-		t.Errorf("expected [MTU:1492] on silent timeout hop in view, got:\n%s", view)
+	if !containsString(view, "MTU 1492") {
+		t.Errorf("expected MTU 1492 on silent timeout hop in view, got:\n%s", view)
 	}
 }
 
@@ -689,27 +556,25 @@ func TestTargetTTL(t *testing.T) {
 		t.Errorf("TargetTTL = %d, want smallest matching TTL 3", got)
 	}
 
-	// Model hides rows beyond TargetTTL and shows them again if path lengthens.
-	var m tea.Model = NewMTRModel("target.example", "192.0.2.9")
-	m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 3, IP: target, RTT: 3 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 4, IP: net.ParseIP("192.0.2.8"), RTT: 4 * time.Millisecond})
+	model := NewMTRModel("target.example", "192.0.2.9")
+	model.HandleEvent(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 3, IP: target, RTT: 3 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 4, IP: net.ParseIP("192.0.2.8"), RTT: 4 * time.Millisecond})
 
-	ordered := m.(*MTRModel).GetOrderedStats()
+	ordered := model.GetOrderedStats()
 	if len(ordered) != 2 || ordered[1].TTL != 2 {
 		t.Fatalf("expected visible TTLs [1, 2], got %d rows", len(ordered))
 	}
-	if containsString(m.(*MTRModel).View(), "192.0.2.8") {
+	if containsString(model.View(), "192.0.2.8") {
 		t.Errorf("expected phantom row TTL 4 (192.0.2.8) to be hidden")
 	}
 
-	// Path lengthens: TTL 2 and 3 become transit routers, TTL 4 becomes target.
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: net.ParseIP("192.0.2.2"), RTT: 2 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 3, IP: net.ParseIP("192.0.2.3"), RTT: 3 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 4, IP: target, RTT: 4 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 2, IP: net.ParseIP("192.0.2.2"), RTT: 2 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 3, IP: net.ParseIP("192.0.2.3"), RTT: 3 * time.Millisecond})
+	model.HandleEvent(ProbeResultMsg{TTL: 4, IP: target, RTT: 4 * time.Millisecond})
 
-	ordered = m.(*MTRModel).GetOrderedStats()
+	ordered = model.GetOrderedStats()
 	if len(ordered) != 4 || ordered[3].TTL != 4 {
 		t.Fatalf("expected TTLs [1..4] after path lengthens, got %d rows", len(ordered))
 	}
@@ -717,36 +582,32 @@ func TestTargetTTL(t *testing.T) {
 
 func TestMTR_ResetWhilePaused_KeepsNames(t *testing.T) {
 	ip := net.ParseIP("192.0.2.1")
-	var m tea.Model = NewMTRModel("example.com", "192.0.2.10")
-	m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: ip, RTT: 5 * time.Millisecond})
-	m, _ = m.Update(EnrichmentMsg{
+	model := NewMTRModel("example.com", "192.0.2.10")
+	model.HandleEvent(ProbeResultMsg{TTL: 1, IP: ip, RTT: 5 * time.Millisecond})
+	model.HandleEvent(EnrichmentMsg{
 		IP:         "192.0.2.1",
 		Enrichment: hop.Enrichment{ASN: 64500, Hostname: "gw.example"},
 	})
-	m, _ = m.Update(CycleCompleteMsg{Cycle: 2, Reached: false})
+	model.HandleEvent(CycleCompleteMsg{Cycle: 2, Reached: false})
 
-	// Pause, reset, resume.
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	model.HandleEvent(KeyEvent{Key: "p"})
+	model.HandleEvent(KeyEvent{Key: "r"})
+	model.HandleEvent(KeyEvent{Key: "p"})
 
-	mtr := m.(*MTRModel)
-	if mtr.cycles != 0 || len(mtr.stats) != 0 {
-		t.Fatalf("expected cycles=0 and empty stats after reset, got cycles=%d stats=%d", mtr.cycles, len(mtr.stats))
+	if model.cycles != 0 || len(model.stats) != 0 {
+		t.Fatalf("expected cycles=0 and empty stats after reset, got cycles=%d stats=%d", model.cycles, len(model.stats))
 	}
 
-	// Next probe without inline enrichment should immediately reuse cached name and ASN.
-	m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: ip, RTT: 4 * time.Millisecond})
-	mtr = m.(*MTRModel)
-	if mtr.stats[1].Sent != 1 {
-		t.Errorf("expected Sent=1 after reset + 1 probe, got %d", mtr.stats[1].Sent)
+	model.HandleEvent(ProbeResultMsg{TTL: 1, IP: ip, RTT: 4 * time.Millisecond})
+	if model.stats[1].Sent != 1 {
+		t.Errorf("expected Sent=1 after reset + 1 probe, got %d", model.stats[1].Sent)
 	}
-	view := mtr.View()
+	view := StripANSI(model.View())
 	if !containsString(view, "gw.example") {
 		t.Errorf("expected cached hostname 'gw.example' preserved after reset, got:\n%s", view)
 	}
-	if !containsString(view, "[AS64500]") {
-		t.Errorf("expected cached ASN '[AS64500]' preserved after reset, got:\n%s", view)
+	if !containsString(view, "AS64500") {
+		t.Errorf("expected cached ASN 'AS64500' preserved after reset, got:\n%s", view)
 	}
 }
 
@@ -777,7 +638,7 @@ func TestMTR_SlowEnrichment_DoesNotDelayProbes(t *testing.T) {
 		return hop.Enrichment{Hostname: "host-" + ip.String()}
 	}
 
-	events := make(chan tea.Msg, 32)
+	events := make(chan Event, 32)
 	pool := NewEnrichmentPool(ctx, events, 8, lookup)
 
 	ips := []net.IP{
@@ -791,7 +652,7 @@ func TestMTR_SlowEnrichment_DoesNotDelayProbes(t *testing.T) {
 	start := time.Now()
 	for i, ip := range ips {
 		pool.Enqueue(ip)
-		pool.Enqueue(ip) // duplicate must be deduplicated
+		pool.Enqueue(ip)
 		events <- ProbeResultMsg{TTL: i + 1, IP: ip, RTT: time.Millisecond}
 	}
 
@@ -810,7 +671,6 @@ func TestMTR_SlowEnrichment_DoesNotDelayProbes(t *testing.T) {
 		t.Fatalf("slow enrichment delayed probes: took %v (want < 200ms)", elapsed)
 	}
 
-	// Wait for in-flight lookups before closing events and verify deduplication + bound.
 	pool.Wait()
 	close(events)
 	for msg := range events {
@@ -854,7 +714,7 @@ func TestMTR_SlowEnrichment_DoesNotDelayProbes(t *testing.T) {
 		}
 
 		const totalIPs = 12
-		bEvents := make(chan tea.Msg, totalIPs)
+		bEvents := make(chan Event, totalIPs)
 		bPool := NewEnrichmentPool(ctx, bEvents, 8, bLookup)
 		for i := 1; i <= totalIPs; i++ {
 			bPool.Enqueue(net.IPv4(192, 0, 2, byte(i)))
@@ -889,7 +749,7 @@ func TestMTR_SlowEnrichment_DoesNotDelayProbes(t *testing.T) {
 		}
 
 		const totalIPs = 12
-		cEvents := make(chan tea.Msg, totalIPs)
+		cEvents := make(chan Event, totalIPs)
 		cPool := NewEnrichmentPool(ctx, cEvents, 8, cLookup)
 		for i := 1; i <= totalIPs; i++ {
 			cPool.Enqueue(net.IPv4(198, 51, 100, byte(i)))
@@ -926,21 +786,20 @@ func TestMTR_ECMP_AsyncNonPrimaryEnrichment_DoesNotClobberPrimary(t *testing.T) 
 	enrichB := hop.Enrichment{ASN: 64502, Hostname: "router-b.example"}
 
 	t.Run("secondary_enriched_while_primary_unmatched", func(t *testing.T) {
-		var m tea.Model = NewMTRModel("target.example", "192.0.2.10")
-		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
-		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
-		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipB, RTT: 6 * time.Millisecond})
-		m, _ = m.Update(EnrichmentMsg{IP: ipB.String(), Enrichment: enrichB})
+		m := NewMTRModel("target.example", "192.0.2.10")
+		m.HandleEvent(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
+		m.HandleEvent(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
+		m.HandleEvent(ProbeResultMsg{TTL: 2, IP: ipB, RTT: 6 * time.Millisecond})
+		m.HandleEvent(EnrichmentMsg{IP: ipB.String(), Enrichment: enrichB})
 
-		mtr := m.(*MTRModel)
-		s := mtr.stats[2]
+		s := m.stats[2]
 		if !s.PrimaryIP().Equal(ipA) {
 			t.Fatalf("primary IP = %v, want %v", s.PrimaryIP(), ipA)
 		}
 		if pe := s.PrimaryEnrichment(); pe != (hop.Enrichment{}) {
 			t.Errorf("PrimaryEnrichment() = %+v, want empty (must not inherit secondary IP B)", pe)
 		}
-		view := mtr.View()
+		view := StripANSI(m.View())
 		if containsString(view, "router-b.example") || containsString(view, "AS64502") {
 			t.Errorf("collapsed row for primary IP A must not show secondary IP B's enrichment:\n%s", view)
 		}
@@ -950,21 +809,20 @@ func TestMTR_ECMP_AsyncNonPrimaryEnrichment_DoesNotClobberPrimary(t *testing.T) 
 	})
 
 	t.Run("earlier_primary_enriched_before_new_primary_takes_over", func(t *testing.T) {
-		var m tea.Model = NewMTRModel("target.example", "192.0.2.10")
-		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipB, RTT: 6 * time.Millisecond})
-		m, _ = m.Update(EnrichmentMsg{IP: ipB.String(), Enrichment: enrichB})
-		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
-		m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
+		m := NewMTRModel("target.example", "192.0.2.10")
+		m.HandleEvent(ProbeResultMsg{TTL: 2, IP: ipB, RTT: 6 * time.Millisecond})
+		m.HandleEvent(EnrichmentMsg{IP: ipB.String(), Enrichment: enrichB})
+		m.HandleEvent(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
+		m.HandleEvent(ProbeResultMsg{TTL: 2, IP: ipA, RTT: 5 * time.Millisecond})
 
-		mtr := m.(*MTRModel)
-		s := mtr.stats[2]
+		s := m.stats[2]
 		if !s.PrimaryIP().Equal(ipA) {
 			t.Fatalf("primary IP = %v, want %v", s.PrimaryIP(), ipA)
 		}
 		if pe := s.PrimaryEnrichment(); pe != (hop.Enrichment{}) {
 			t.Errorf("PrimaryEnrichment() = %+v, want empty (must not fall back to IP B)", pe)
 		}
-		view := mtr.View()
+		view := StripANSI(m.View())
 		if containsString(view, "router-b.example") || containsString(view, "AS64502") {
 			t.Errorf("collapsed row for new primary IP A must not show IP B's enrichment:\n%s", view)
 		}
@@ -974,63 +832,58 @@ func TestMTR_ECMP_AsyncNonPrimaryEnrichment_DoesNotClobberPrimary(t *testing.T) 
 func TestMTRModel_View_CompletedOmitsFooter(t *testing.T) {
 	t.Run("quit_key_omits_footer", func(t *testing.T) {
 		model := NewMTRModel("example.com", "192.0.2.1")
-		updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
-		m := updated.(*MTRModel)
-		if m.running {
+		model.HandleEvent(KeyEvent{Key: "q"})
+		if model.running {
 			t.Fatal("expected running=false after 'q'")
 		}
-		if m.completed {
+		if model.Completed() {
 			t.Error("expected completed=false after 'q'")
 		}
-		view := m.View()
-		if containsString(view, "Press 'e' expand ECMP") {
+		view := StripANSI(model.View())
+		if containsString(view, "p pause") || containsString(view, "q quit") {
 			t.Errorf("expected interactive prompt omitted after 'q', got:\n%s", view)
 		}
 	})
 
 	t.Run("quit_then_rundone_stays_incomplete", func(t *testing.T) {
 		model := NewMTRModel("example.com", "192.0.2.1")
-		updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
-		updated, _ = updated.Update(RunDoneMsg{TargetIndex: 0, Err: nil})
-		m := updated.(*MTRModel)
-		if m.completed {
+		model.HandleEvent(KeyEvent{Key: "q"})
+		model.HandleEvent(RunDoneMsg{TargetIndex: 0, Err: nil})
+		if model.Completed() {
 			t.Error("expected completed=false when 'q' preceded RunDoneMsg{Err: nil}")
 		}
 	})
 
 	t.Run("run_done_error_omits_footer", func(t *testing.T) {
 		model := NewMTRModel("example.com", "192.0.2.1")
-		updated, _ := model.Update(RunDoneMsg{TargetIndex: 0, Err: errors.New("boom")})
-		m := updated.(*MTRModel)
-		if m.running {
+		model.HandleEvent(RunDoneMsg{TargetIndex: 0, Err: errors.New("boom")})
+		if model.running {
 			t.Fatal("expected running=false after RunDoneMsg error")
 		}
-		if m.completed {
+		if model.Completed() {
 			t.Error("expected completed=false after RunDoneMsg error")
 		}
-		view := m.View()
-		if containsString(view, "Press 'e' expand ECMP") {
+		view := StripANSI(model.View())
+		if containsString(view, "p pause") || containsString(view, "q quit") {
 			t.Errorf("expected interactive prompt omitted after error, got:\n%s", view)
 		}
 	})
 
 	t.Run("run_done_clean_omits_footer", func(t *testing.T) {
 		model := NewMTRModel("example.com", "192.0.2.1")
-		var m tea.Model = model
-		m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 5 * time.Millisecond})
-		m, _ = m.Update(RunDoneMsg{TargetIndex: 0, Err: nil})
-		mtr := m.(*MTRModel)
-		if mtr.running {
+		model.HandleEvent(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 5 * time.Millisecond})
+		model.HandleEvent(RunDoneMsg{TargetIndex: 0, Err: nil})
+		if model.running {
 			t.Fatal("expected running=false after RunDoneMsg")
 		}
-		if !mtr.completed {
+		if !model.Completed() {
 			t.Error("expected completed=true after RunDoneMsg{Err: nil}")
 		}
-		view := mtr.View()
+		view := StripANSI(model.View())
 		if !containsString(view, "192.0.2.1") {
 			t.Errorf("expected hop data retained in final view, got:\n%s", view)
 		}
-		if containsString(view, "Press 'e' expand ECMP") {
+		if containsString(view, "p pause") || containsString(view, "q quit") {
 			t.Errorf("expected interactive prompt omitted after clean completion, got:\n%s", view)
 		}
 	})
@@ -1038,14 +891,14 @@ func TestMTRModel_View_CompletedOmitsFooter(t *testing.T) {
 
 func TestMTRModel_ShortenedRoute_NoFalseRateLimitOrBadges(t *testing.T) {
 	target := net.ParseIP("192.0.2.9")
-	var m tea.Model = NewMTRModel("target.example", target.String())
+	m := NewMTRModel("target.example", target.String())
 
 	// Initial 4-hop route: hop 2 times out once (no ECMP), hops 1/3/4 at 0% loss, hop 4 reaches target with MPLS and ECMP.
-	m, _ = m.Update(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 1 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, Timeout: true})
-	m, _ = m.Update(ProbeResultMsg{TTL: 3, IP: net.ParseIP("192.0.2.3"), RTT: 3 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 4, IP: net.ParseIP("192.0.2.4"), RTT: 4 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{
+	m.HandleEvent(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 1 * time.Millisecond})
+	m.HandleEvent(ProbeResultMsg{TTL: 2, Timeout: true})
+	m.HandleEvent(ProbeResultMsg{TTL: 3, IP: net.ParseIP("192.0.2.3"), RTT: 3 * time.Millisecond})
+	m.HandleEvent(ProbeResultMsg{TTL: 4, IP: net.ParseIP("192.0.2.4"), RTT: 4 * time.Millisecond})
+	m.HandleEvent(ProbeResultMsg{
 		TTL:  4,
 		IP:   target,
 		RTT:  4 * time.Millisecond,
@@ -1053,52 +906,40 @@ func TestMTRModel_ShortenedRoute_NoFalseRateLimitOrBadges(t *testing.T) {
 	})
 
 	// Route shortens to target at hop 2 with 25% loss (3 recv / 4 sent, single IP so no ECMP at hop 2).
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
-	m, _ = m.Update(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
-	m, _ = m.Update(CycleCompleteMsg{Cycle: 2, Reached: true})
+	m.HandleEvent(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
+	m.HandleEvent(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
+	m.HandleEvent(ProbeResultMsg{TTL: 2, IP: target, RTT: 2 * time.Millisecond})
+	m.HandleEvent(CycleCompleteMsg{Cycle: 2, Reached: true})
 
-	mtr := m.(*MTRModel)
-	if mtr.stats[2].RateLimited {
+	if m.stats[2].RateLimited {
 		t.Errorf("hop 2 (now target) must not be flagged RateLimited by hidden downstream hops 3-4")
 	}
-	if mtr.stats[3].RateLimited || mtr.stats[4].RateLimited {
+	if m.stats[3].RateLimited || m.stats[4].RateLimited {
 		t.Errorf("hidden hops 3-4 must have RateLimited=false")
 	}
 
-	view := mtr.View()
-	if containsString(view, "[RL?]") {
-		t.Errorf("expected no [RL?] marker for shortened route target, got:\n%s", view)
+	view := StripANSI(m.View())
+	if containsString(view, "RL?") {
+		t.Errorf("expected no RL? marker for shortened route target, got:\n%s", view)
 	}
-	statusLine := ""
-	for _, line := range strings.Split(view, "\n") {
-		if containsString(line, "Cycles:") {
-			statusLine = line
-			break
-		}
+	if containsString(view, "MPLS") {
+		t.Errorf("expected no MPLS badge from hidden hop 4, got:\n%s", view)
 	}
-	if statusLine == "" {
-		t.Fatalf("expected status bar line in view:\n%s", view)
+	if containsString(view, "ECMP") {
+		t.Errorf("expected no ECMP badge from hidden hop 4, got:\n%s", view)
 	}
-	if containsString(statusLine, "MPLS") {
-		t.Errorf("expected no MPLS badge from hidden hop 4, got status line: %q", statusLine)
-	}
-	if containsString(statusLine, "ECMP") {
-		t.Errorf("expected no ECMP badge from hidden hop 4, got status line: %q", statusLine)
-	}
-	if !containsString(statusLine, "Hops: 2") {
-		t.Errorf("expected Hops: 2 in status bar, got: %q", statusLine)
+	if !containsString(view, "2 hops") {
+		t.Errorf("expected '2 hops' in header, got:\n%s", view)
 	}
 }
 
 func TestNoColor_AppliesToMTR(t *testing.T) {
-	orig := lipgloss.ColorProfile()
-	t.Cleanup(func() { lipgloss.SetColorProfile(orig) })
-	lipgloss.SetColorProfile(termenv.TrueColor)
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
 
 	populate := func(m *MTRModel) {
-		var model tea.Model = m
-		model, _ = model.Update(ProbeResultMsg{
+		m.HandleEvent(ProbeResultMsg{
 			TTL:          1,
 			IP:           net.ParseIP("192.0.2.1"),
 			RTT:          5 * time.Millisecond,
@@ -1108,17 +949,15 @@ func TestNoColor_AppliesToMTR(t *testing.T) {
 			NAT:          true,
 			Enrichment:   hop.Enrichment{ASN: 64500, Hostname: "gw.example"},
 		})
-		model, _ = model.Update(ProbeResultMsg{
+		m.HandleEvent(ProbeResultMsg{
 			TTL:        1,
 			IP:         net.ParseIP("192.0.2.2"),
 			RTT:        7 * time.Millisecond,
 			Enrichment: hop.Enrichment{ASN: 64501, Hostname: "gw2.example"},
 		})
-		model, _ = model.Update(ProbeResultMsg{TTL: 2, Timeout: true})
-		model, _ = model.Update(CycleCompleteMsg{Cycle: 1, Reached: false})
-		m.mu.Lock()
-		m.showECMP = true
-		m.mu.Unlock()
+		m.HandleEvent(ProbeResultMsg{TTL: 2, Timeout: true})
+		m.HandleEvent(CycleCompleteMsg{Cycle: 1, Reached: false})
+		m.HandleEvent(KeyEvent{Key: "e"})
 	}
 
 	m := NewMTRModel("target.example", "192.0.2.10")
@@ -1129,7 +968,7 @@ func TestNoColor_AppliesToMTR(t *testing.T) {
 	populate(sm.models[1])
 
 	if !strings.Contains(m.View(), "\x1b[") {
-		t.Fatal("expected ANSI sequences in MTR view when TrueColor profile is forced")
+		t.Fatal("expected ANSI sequences in MTR view when colors are enabled")
 	}
 
 	DisableColors()
@@ -1141,8 +980,199 @@ func TestNoColor_AppliesToMTR(t *testing.T) {
 		t.Errorf("expected no ANSI escape sequences in running SplitMTR view after DisableColors, got:\n%q", view)
 	}
 
-	m.Update(RunDoneMsg{TargetIndex: 0, Err: nil})
+	m.HandleEvent(RunDoneMsg{TargetIndex: 0, Err: nil})
 	if view := m.View(); strings.Contains(view, "\x1b[") {
 		t.Errorf("expected no ANSI escape sequences in completed MTR view after DisableColors, got:\n%q", view)
+	}
+}
+
+func TestMTRModel_View_HeaderShowsGtraceMetaAndState(t *testing.T) {
+	opts := MTROptions{
+		Protocol:    "tcp",
+		Port:        443,
+		DiscoverMTU: true,
+		Width:       108,
+		NoColor:     true,
+	}
+	m := NewMTRModelWithOptions("cloudflare.com", "104.16.132.229", opts)
+
+	live := m.View()
+	if strings.Contains(live, "gtr →") {
+		t.Errorf("header still contains legacy 'gtr →':\n%s", live)
+	}
+	for _, want := range []string{"gtrace", "cloudflare.com", "104.16.132.229", "TCP:443 · IPv4 · MTU", "● live", "0s"} {
+		if !strings.Contains(live, want) {
+			t.Errorf("live header missing %q:\n%s", want, live)
+		}
+	}
+	// Whole-second elapsed format (never decimal milliseconds like 0.123s or 12ms)
+	firstLine := strings.Split(live, "\n")[0]
+	if strings.Contains(firstLine, "ms") {
+		t.Errorf("header elapsed should use whole seconds, got %q", firstLine)
+	}
+
+	// Paused state
+	m.HandleEvent(KeyEvent{Key: "p"})
+	if paused := m.View(); !strings.Contains(paused, "⏸ paused") || !strings.Contains(paused, "p resume") {
+		t.Errorf("paused view missing '⏸ paused' or 'p resume':\n%s", paused)
+	}
+	m.HandleEvent(KeyEvent{Key: "p"})
+
+	// Clean completion state
+	doneModel := NewMTRModelWithOptions("cloudflare.com", "104.16.132.229", opts)
+	doneModel.HandleEvent(RunDoneMsg{Err: nil})
+	if done := doneModel.View(); !strings.Contains(done, "✓ done") {
+		t.Errorf("completed view missing '✓ done':\n%s", done)
+	}
+
+	// User stopped state
+	stopModel := NewMTRModelWithOptions("cloudflare.com", "104.16.132.229", opts)
+	stopModel.HandleEvent(KeyEvent{Key: "q"})
+	if stopped := stopModel.View(); !strings.Contains(stopped, "■ stopped") {
+		t.Errorf("stopped view missing '■ stopped':\n%s", stopped)
+	}
+
+	// Error state
+	errModel := NewMTRModelWithOptions("cloudflare.com", "104.16.132.229", opts)
+	errModel.HandleEvent(RunDoneMsg{Err: errors.New("socket error")})
+	if errored := errModel.View(); !strings.Contains(errored, "✕ error") {
+		t.Errorf("error view missing '✕ error':\n%s", errored)
+	}
+}
+
+func TestMTRModel_View_ResponsiveWidthTiers(t *testing.T) {
+	makeModel := func(width int) *MTRModel {
+		m := NewMTRModelWithOptions("cloudflare.com", "104.16.132.229", MTROptions{
+			Width:   width,
+			NoColor: true,
+		})
+		m.HandleEvent(ProbeResultMsg{
+			TTL: 1,
+			IP:  net.ParseIP("192.168.1.1"),
+			RTT: 2 * time.Millisecond,
+			Enrichment: hop.Enrichment{
+				Hostname: "very-long-router-hostname-in-東京-datacenter.example.net",
+			},
+		})
+		m.HandleEvent(ProbeResultMsg{
+			TTL: 2,
+			IP:  net.ParseIP("62.115.140.12"),
+			RTT: 58 * time.Millisecond,
+			Enrichment: hop.Enrichment{
+				ASN:      1299,
+				ASOrg:    "Arelion",
+				City:     "Paris",
+				Country:  "FR",
+				Hostname: "par-b1-link.ip.twelve99.net",
+			},
+			MPLS: []hop.MPLSLabel{{Label: 100, S: true}},
+		})
+		return m
+	}
+
+	// Narrow (80 cols): omits Best/Wrst/StDv/Notes; every line <= 80 cells.
+	narrow := makeModel(80).View()
+	for _, col := range []string{"Best", "Wrst", "StDv", "Notes"} {
+		if strings.Contains(narrow, col) {
+			t.Errorf("narrow (80) tier should omit %q:\n%s", col, narrow)
+		}
+	}
+	for i, line := range strings.Split(narrow, "\n") {
+		if w := DisplayWidth(line); w > 80 {
+			t.Errorf("narrow line %d DisplayWidth = %d > 80: %q", i, w, line)
+		}
+	}
+
+	// Standard (108 cols): includes full stats + Notes; omits Network/Location; every line <= 108 cells.
+	std := makeModel(108).View()
+	for _, col := range []string{"#", "Host", "ASN", "Loss%", "Snt", "Best", "Avg", "Wrst", "Last", "StDv", "Trend", "Notes"} {
+		if !strings.Contains(std, col) {
+			t.Errorf("standard (108) tier missing column %q:\n%s", col, std)
+		}
+	}
+	if !strings.Contains(std, "priv") {
+		t.Errorf("standard tier should label private IP as 'priv':\n%s", std)
+	}
+	for i, line := range strings.Split(std, "\n") {
+		if w := DisplayWidth(line); w > 108 {
+			t.Errorf("standard line %d DisplayWidth = %d > 108: %q", i, w, line)
+		}
+	}
+
+	// Wide (144 cols): adds Network (AS org) and Location; every line <= 144 cells.
+	wide := makeModel(144).View()
+	for _, want := range []string{"Network", "Location", "Arelion", "Paris, FR"} {
+		if !strings.Contains(wide, want) {
+			t.Errorf("wide (144) tier missing %q:\n%s", want, wide)
+		}
+	}
+	for i, line := range strings.Split(wide, "\n") {
+		if w := DisplayWidth(line); w > 144 {
+			t.Errorf("wide line %d DisplayWidth = %d > 144: %q", i, w, line)
+		}
+	}
+}
+
+func TestMTRModel_View_SemanticColorsAndZeroLossDim(t *testing.T) {
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
+
+	m := NewMTRModelWithOptions("target.example", "192.0.2.10", MTROptions{Width: 108})
+	// Hop 1: fast (<50ms, 0% loss)
+	m.HandleEvent(ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 12 * time.Millisecond})
+	// Hop 2: medium (60ms) + rate-limited loss (>10%, downstream 0%)
+	m.HandleEvent(ProbeResultMsg{TTL: 2, IP: net.ParseIP("192.0.2.2"), RTT: 60 * time.Millisecond})
+	m.HandleEvent(ProbeResultMsg{TTL: 2, Timeout: true})
+	// Hop 3: slow (180ms, 0% loss)
+	m.HandleEvent(ProbeResultMsg{TTL: 3, IP: net.ParseIP("192.0.2.10"), RTT: 180 * time.Millisecond})
+	m.HandleEvent(CycleCompleteMsg{Cycle: 2, Reached: true})
+
+	view := m.View()
+	if !strings.Contains(view, "\x1b[32m") {
+		t.Errorf("expected green ANSI (32) for <50ms RTT:\n%q", view)
+	}
+	if !strings.Contains(view, "\x1b[33m") {
+		t.Errorf("expected yellow ANSI (33) for 60ms RTT and RL? loss:\n%q", view)
+	}
+	if !strings.Contains(view, "\x1b[31m") {
+		t.Errorf("expected red ANSI (31) for 180ms RTT:\n%q", view)
+	}
+	if !strings.Contains(view, "\x1b[2m  0.0%\x1b[0m") {
+		t.Errorf("expected dim ANSI (2) for 0.0%% loss:\n%q", view)
+	}
+	if !strings.Contains(view, "\x1b[33m 50.0%\x1b[0m") {
+		t.Errorf("expected yellow ANSI (33) for rate-limited 50.0%% loss (not bold red):\n%q", view)
+	}
+
+	DisableColors()
+	if plain := m.View(); strings.Contains(plain, "\x1b[") {
+		t.Errorf("DisableColors emitted ANSI:\n%q", plain)
+	}
+}
+
+func TestMTRModel_ResizeEvent_UpdatesTier(t *testing.T) {
+	m := NewMTRModelWithOptions("target.example", "192.0.2.10", MTROptions{NoColor: true})
+	m.HandleEvent(ProbeResultMsg{
+		TTL: 1,
+		IP:  net.ParseIP("62.115.140.12"),
+		RTT: 10 * time.Millisecond,
+		Enrichment: hop.Enrichment{
+			ASN:     1299,
+			ASOrg:   "Arelion",
+			IX:      "DE-CIX",
+			City:    "Frankfurt",
+			Country: "DE",
+		},
+	})
+
+	m.HandleEvent(ResizeEvent{Width: 80, Height: 24})
+	if v := m.View(); strings.Contains(v, "Best") || strings.Contains(v, "Location") {
+		t.Errorf("expected narrow tier after ResizeEvent(80,24), got:\n%s", v)
+	}
+
+	m.HandleEvent(ResizeEvent{Width: 144, Height: 30})
+	if v := m.View(); !strings.Contains(v, "Network") || !strings.Contains(v, "Location") || !strings.Contains(v, "DE-CIX") {
+		t.Errorf("expected wide tier with IX location after ResizeEvent(144,30), got:\n%s", v)
 	}
 }

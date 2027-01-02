@@ -3,11 +3,12 @@ package display
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
@@ -24,7 +25,7 @@ type MultiCycleCompleteMsg struct {
 	Reached     bool
 }
 
-// SplitMTRModel is a Bubbletea model that renders multiple MTR targets side-by-side.
+// SplitMTRModel renders multiple MTR targets side-by-side or stacked.
 type SplitMTRModel struct {
 	models       []*MTRModel
 	width        int
@@ -48,26 +49,18 @@ func NewSplitMTRModel(targets, targetIPs []string) *SplitMTRModel {
 	}
 }
 
-// Init implements tea.Model.
-func (m *SplitMTRModel) Init() tea.Cmd {
-	if len(m.models) > 0 {
-		return m.models[0].Init()
-	}
-	return nil
-}
-
-// Update implements tea.Model.
-func (m *SplitMTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
+// HandleEvent processes a single UI, resize, probe, or lifecycle event.
+func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
+	switch msg := ev.(type) {
+	case KeyEvent:
+		switch msg.Key {
 		case "q", "ctrl+c":
 			for _, model := range m.models {
 				model.mu.Lock()
 				model.running = false
 				model.mu.Unlock()
 			}
-			return m, tea.Quit
+			return true
 		case "p":
 			newPaused := false
 			if len(m.models) > 0 {
@@ -103,9 +96,16 @@ func (m *SplitMTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
+	case ResizeEvent:
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+		}
+		if len(m.models) == 1 {
+			m.models[0].HandleEvent(msg)
+		}
 
 	case MultiProbeResultMsg:
 		if msg.TargetIndex >= 0 && msg.TargetIndex < len(m.models) {
@@ -151,17 +151,27 @@ func (m *SplitMTRModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if allDone {
 			m.completed = wasRunning && allOK
-			return m, tea.Quit
+			return true
 		}
 
 	case TickMsg:
-		// Refresh
+		// Refresh on next render tick.
 	}
 
-	return m, nil
+	return false
 }
 
-// View implements tea.Model.
+// Completed reports whether all targets finished cleanly without user quit or error.
+func (m *SplitMTRModel) Completed() bool {
+	return m.completed
+}
+
+// Err returns the combined target errors, if any.
+func (m *SplitMTRModel) Err() error {
+	return errors.Join(m.errs...)
+}
+
+// View renders the split-pane MTR view.
 func (m *SplitMTRModel) View() string {
 	if len(m.models) == 0 {
 		return ""
@@ -172,13 +182,12 @@ func (m *SplitMTRModel) View() string {
 		return m.models[0].View()
 	}
 
-	// Multi-target: render side-by-side
+	// Multi-target: render side-by-side (reworked in Task 4)
 	paneWidth := m.width / len(m.models)
 	if paneWidth < 40 {
 		paneWidth = 40
 	}
 
-	// Render each pane independently
 	panes := make([][]string, len(m.models))
 	maxLines := 0
 	for i, model := range m.models {
@@ -188,14 +197,12 @@ func (m *SplitMTRModel) View() string {
 		}
 	}
 
-	// Pad short panes
 	for i := range panes {
 		for len(panes[i]) < maxLines {
 			panes[i] = append(panes[i], strings.Repeat(" ", paneWidth))
 		}
 	}
 
-	// Merge lines side-by-side
 	var b strings.Builder
 	sep := " │ "
 	for line := 0; line < maxLines; line++ {
@@ -223,7 +230,6 @@ func (m *SplitMTRModel) View() string {
 		return strings.TrimSuffix(b.String(), "\n")
 	}
 
-	// Shared help bar
 	b.WriteString("\n")
 	paused := false
 	modeStr := "[DNS]"
@@ -253,17 +259,14 @@ func (m *SplitMTRModel) renderPane(model *MTRModel, paneWidth int) []string {
 
 	var lines []string
 
-	// Title
 	title := fmt.Sprintf("gtr → %s (%s)", model.target, model.targetIP)
 	lines = append(lines, FitText(title, paneWidth))
 	lines = append(lines, strings.Repeat("─", paneWidth))
 
-	// Compact header
 	header := fmt.Sprintf("%-3s %-15s %5s %4s %7s %7s", "Hop", "Host", "Loss%", "Snt", "Avg", "Last")
 	lines = append(lines, FitText(header, paneWidth))
 	lines = append(lines, strings.Repeat("─", paneWidth))
 
-	// Hops
 	orderedStats := model.getOrderedStatsLocked()
 	for _, stats := range orderedStats {
 		line := m.formatCompactRow(model, stats)
@@ -292,7 +295,6 @@ func (m *SplitMTRModel) renderPane(model *MTRModel, paneWidth int) []string {
 		lines = append(lines, FitText("Error: "+model.err.Error(), paneWidth))
 	}
 
-	// Status
 	lines = append(lines, strings.Repeat("─", paneWidth))
 	status := fmt.Sprintf("Cycles: %d | Hops: %d", model.cycles, len(orderedStats))
 	lines = append(lines, FitText(status, paneWidth))
@@ -333,32 +335,18 @@ func (m *SplitMTRModel) formatCompactRow(model *MTRModel, stats *HopStats) strin
 		stats.TTL, host, stats.LossPercent(), stats.Sent, avg, last)
 }
 
-// RunSplitMTR runs the split-pane MTR TUI program using a single ordered event channel and shared pause flag.
-func RunSplitMTR(targets, targetIPs []string, events <-chan tea.Msg, paused *atomic.Bool) (finalView string, err error) {
+// RunSplitMTR runs the split-pane live MTR view inline on out.
+func RunSplitMTR(out io.Writer, in *os.File, targets, targetIPs []string, opts MTROptions, events <-chan Event, paused *atomic.Bool) error {
+	if !ShouldColor(out, opts.NoColor) {
+		opts.NoColor = true
+	}
 	model := NewSplitMTRModel(targets, targetIPs)
 	model.pausedAtomic = paused
-	if paused != nil {
-		initial := paused.Load()
-		for _, m := range model.models {
-			m.paused = initial
+	for _, sub := range model.models {
+		sub.opts = opts
+		if paused != nil {
+			sub.paused = paused.Load()
 		}
 	}
-
-	p := tea.NewProgram(model, tea.WithAltScreen())
-	stopForward := forwardEvents(p, events)
-
-	finalModel, err := p.Run()
-	stopForward()
-
-	var runErr error
-	if fm, ok := finalModel.(*SplitMTRModel); ok {
-		if fm.completed {
-			finalView = fm.View()
-		}
-		runErr = errors.Join(fm.errs...)
-	}
-	if err != nil {
-		return finalView, err
-	}
-	return finalView, runErr
+	return RunLive(out, in, model, events)
 }

@@ -14,11 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/export"
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
-	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
 )
 
@@ -1903,9 +1902,9 @@ func TestRootCommand_OfflineEnricherUsesLocalIX(t *testing.T) {
 }
 
 func TestRootCommand_NoColorDisablesColors(t *testing.T) {
-	orig := lipgloss.ColorProfile()
-	t.Cleanup(func() { lipgloss.SetColorProfile(orig) })
-	lipgloss.SetColorProfile(termenv.TrueColor)
+	orig := display.ColorsEnabled()
+	t.Cleanup(func() { display.SetColorsEnabled(orig) })
+	display.SetColorsEnabled(true)
 
 	cmd := NewRootCmd("dev")
 	buf := new(bytes.Buffer)
@@ -1916,7 +1915,7 @@ func TestRootCommand_NoColorDisablesColors(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got := lipgloss.ColorProfile(); got != termenv.Ascii {
-		t.Errorf("lipgloss.ColorProfile() = %v, want termenv.Ascii", got)
+	if display.ColorsEnabled() {
+		t.Errorf("display.ColorsEnabled() = true, want false after --no-color")
 	}
 }
