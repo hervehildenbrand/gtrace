@@ -17,8 +17,9 @@ import (
 	"github.com/muesli/termenv"
 )
 
-// DisableColors disables ANSI color output across lipgloss-styled renderers.
+// DisableColors disables ANSI color output across display renderers.
 func DisableColors() {
+	SetColorsEnabled(false)
 	lipgloss.SetColorProfile(termenv.Ascii)
 }
 

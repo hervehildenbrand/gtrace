@@ -40,6 +40,3 @@ var (
 			Background(lipgloss.Color("235")).
 			Padding(0, 1)
 )
-
-// Sparkline characters (from low to high).
-var sparkChars = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
