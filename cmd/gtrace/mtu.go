@@ -21,6 +21,9 @@ probes carry the Don't Fragment bit and vary in size to find each hop's MTU,
 including PMTUD black holes (hops that silently drop oversized packets).
 
 Equivalent to: gtrace <target> --mtu --simple`,
+		Example: `  gtrace mtu 8.8.8.8                        # ICMP path MTU discovery
+  gtrace mtu -6 google.com                  # IPv6 path MTU discovery
+  gtrace mtu 8.8.8.8 --protocol udp -o mtu.json  # UDP discovery with JSON export`,
 		Args: cobra.ExactArgs(1),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			if cfg.IPv4Only && cfg.IPv6Only {

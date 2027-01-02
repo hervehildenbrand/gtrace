@@ -41,6 +41,9 @@ func NewInfoCmd() *cobra.Command {
 Displays ASN, organization, prefix, country, registry, allocation date,
 and reverse DNS hostname. Uses Team Cymru DNS, ip-api.com, and RIPE REST
 as data sources.`,
+		Example: `  gtrace info 8.8.8.8                      # Look up ASN, prefix, and rDNS
+  gtrace info cloudflare.com -4            # Force IPv4 resolution
+  gtrace info 2606:4700:4700::1111 --json  # JSON output`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if noColor {

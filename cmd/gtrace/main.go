@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -47,6 +46,9 @@ func SetupCmd(version string) *cobra.Command {
 	cmd.AddCommand(NewMTUCmd())
 	cmd.AddCommand(NewPingCmd())
 	cmd.AddCommand(NewDNSCmd())
+	cmd.InitDefaultHelpCmd()
+	cmd.InitDefaultCompletionCmd()
+	silenceCommandTree(cmd)
 	return cmd
 }
 
@@ -54,8 +56,8 @@ func main() {
 	Version = resolveVersion(Version, moduleVersion())
 	cmd := SetupCmd(Version)
 
-	if err := cmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	if executedCmd, err := cmd.ExecuteC(); err != nil {
+		formatCLIError(os.Stderr, executedCmd, err)
 		os.Exit(1)
 	}
 }

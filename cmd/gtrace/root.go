@@ -107,15 +107,28 @@ func NewRootCmd(version string) *cobra.Command {
 	var cfg Config
 
 	cmd := &cobra.Command{
-		Use:   "gtrace <target>",
-		Short: "Advanced network path analysis tool",
+		Use:           "gtrace <target> [targets...]",
+		Short:         "Advanced network path analysis tool",
+		SilenceErrors: true,
+		SilenceUsage:  true,
 		Long: `gtrace combines local traceroute with GlobalPing's distributed probe network,
 featuring advanced diagnostics (MPLS, ECMP, MTU, NAT detection),
-rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
+rich hop enrichment (ASN, geo, hostnames), and inline live MTR.`,
+		Example: `  gtrace 8.8.8.8                                 # Live inline MTR
+  gtrace 8.8.8.8 1.1.1.1                         # Split-pane live MTR
+  gtrace 8.8.8.8 --simple                        # Single-shot trace
+  gtrace 8.8.8.8 --graph --from "Paris;Tokyo"    # Multi-probe path graph
+  gtrace 8.8.8.8 --compare --from Paris          # Compare local vs remote
+  gtrace mtu 8.8.8.8                             # Per-hop path MTU discovery`,
 		Args: cobra.RangeArgs(0, 5),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			// Skip validation for special commands
 			if cfg.DBStatus || cfg.DownloadDB {
+				return nil
+			}
+
+			// Bare invocation (no target and no flags) prints help cleanly without privileges or update check
+			if len(args) == 0 && cmd.Flags().NFlag() == 0 {
 				return nil
 			}
 
@@ -307,6 +320,10 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 				return nil
 			}
 
+			if len(args) == 0 {
+				return cmd.Help()
+			}
+
 			cfg.Target = args[0]
 			cfg.Targets = args
 
@@ -345,9 +362,9 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 	cmd.Flags().StringVar(&cfg.AlertLoss, "alert-loss", "", "Alert on packet loss threshold (e.g., 5%)")
 
 	// Display flags
-	cmd.Flags().BoolVar(&cfg.Simple, "simple", false, "Simple output (no TUI)")
-	cmd.Flags().BoolVar(&cfg.NoColor, "no-color", false, "Disable colors")
-	cmd.Flags().BoolVar(&cfg.Graph, "graph", false, "Render path graph after trace (no TUI)")
+	cmd.Flags().BoolVar(&cfg.Simple, "simple", false, "Single-shot trace output (non-interactive)")
+	cmd.Flags().BoolVar(&cfg.NoColor, "no-color", false, "Disable ANSI colors")
+	cmd.Flags().BoolVar(&cfg.Graph, "graph", false, "Render path graph after a single-shot trace")
 
 	// Export flags
 	cmd.Flags().StringVarP(&cfg.Output, "output", "o", "", "Export to file (json/csv/txt)")
@@ -378,6 +395,8 @@ rich hop enrichment (ASN, geo, hostnames), and real-time MTR-style TUI.`,
 	_ = cmd.Flags().MarkDeprecated("discover-mtu", "use --mtu instead")
 	cmd.Flags().IntVar(&cfg.ProbeSize, "probe-size", 64, "Probe packet size in bytes")
 	cmd.Flags().BoolVarP(&cfg.Decode, "decode", "D", false, "Decode transport headers from ICMP error bodies")
+
+	cmd.SetHelpFunc(renderCommandHelp)
 
 	return cmd
 }
