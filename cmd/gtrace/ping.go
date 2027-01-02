@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
 	"github.com/spf13/cobra"
 )
@@ -21,6 +22,7 @@ func NewPingCmd() *cobra.Command {
 		ipv4     bool
 		ipv6     bool
 		jsonOut  bool
+		noColor  bool
 		apiKey   string
 	)
 
@@ -40,6 +42,9 @@ Examples:
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if noColor {
+				display.DisableColors()
+			}
 			target := args[0]
 
 			if from == "" {
@@ -146,6 +151,7 @@ Examples:
 	cmd.Flags().BoolVarP(&ipv4, "ipv4", "4", false, "Force IPv4 only")
 	cmd.Flags().BoolVarP(&ipv6, "ipv6", "6", false, "Force IPv6 only")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output in JSON format")
+	cmd.Flags().BoolVar(&noColor, "no-color", false, "Disable colors")
 	cmd.Flags().StringVar(&apiKey, "api-key", "", "GlobalPing API key for higher rate limits")
 
 	return cmd
@@ -153,45 +159,65 @@ Examples:
 
 func displayPingResult(cmd *cobra.Command, pr *globalping.PingProbeResult, target string) {
 	w := cmd.OutOrStdout()
+	noColor, _ := cmd.Flags().GetBool("no-color")
+	p := display.NewPalette(display.ShouldColor(w, noColor))
+	width := display.TermWidth(w)
+	if width > 72 {
+		width = 72
+	}
 
-	// Probe location header
 	loc := formatPingProbeLocation(&pr.Probe)
-	fmt.Fprintf(w, "\n=== From %s ===\n", loc)
-
-	// Target info
 	r := pr.Result
+
+	fmt.Fprintln(w)
 	if r.Status != "" && r.Status != string(globalping.StatusFinished) {
-		fmt.Fprintf(w, "Status: %s\n", r.Status)
+		fmt.Fprintln(w, display.RenderSubcmdHeader(p, "ping", target, loc, p.Red("✕ "+r.Status), width))
+		fmt.Fprintf(w, "  Status: %s\n", r.Status)
 		if r.RawOutput != "" {
-			fmt.Fprintf(w, "%s\n", strings.TrimSpace(r.RawOutput))
+			fmt.Fprintf(w, "  %s\n", strings.TrimSpace(r.RawOutput))
 		}
 		return
 	}
+
+	allLost := r.Stats.Total > 0 && r.Stats.Rcv == 0
+	lossText := fmt.Sprintf("%.1f%% loss", r.Stats.Loss)
+	statusStyled := p.StyleLoss(r.Stats.Loss, false, allLost, lossText)
+	if r.Stats.Loss <= 0 && !allLost {
+		statusStyled = p.Green(lossText)
+	}
+
+	fmt.Fprintln(w, display.RenderSubcmdHeader(p, "ping", target, loc, statusStyled, width))
+
+	var fields []display.KVField
 	if r.ResolvedHostname != "" && r.ResolvedHostname != r.ResolvedAddress {
-		fmt.Fprintf(w, "Target: %s (%s)\n", r.ResolvedAddress, r.ResolvedHostname)
-	} else if r.ResolvedAddress != "" {
-		fmt.Fprintf(w, "Target: %s\n", r.ResolvedAddress)
+		fields = append(fields, display.KVField{Label: "Target", Value: fmt.Sprintf("%s (%s)", r.ResolvedAddress, r.ResolvedHostname)})
+	} else if r.ResolvedAddress != "" && r.ResolvedAddress != target {
+		fields = append(fields, display.KVField{Label: "Target", Value: r.ResolvedAddress})
 	}
-
-	fmt.Fprintln(w)
-
-	// Stats
-	fmt.Fprintf(w, "  %d packets sent, %d received, %.1f%% loss\n",
-		r.Stats.Total, r.Stats.Rcv, r.Stats.Loss)
-
+	fields = append(fields, display.KVField{
+		Label: "Packets",
+		Value: fmt.Sprintf("%d sent, %d received", r.Stats.Total, r.Stats.Rcv),
+	})
 	if r.Stats.Min != nil && r.Stats.Avg != nil && r.Stats.Max != nil {
-		fmt.Fprintf(w, "  rtt min/avg/max = %.2f/%.2f/%.2f ms\n",
-			*r.Stats.Min, *r.Stats.Avg, *r.Stats.Max)
+		minD := time.Duration(*r.Stats.Min * float64(time.Millisecond))
+		avgD := time.Duration(*r.Stats.Avg * float64(time.Millisecond))
+		maxD := time.Duration(*r.Stats.Max * float64(time.Millisecond))
+		latVal := fmt.Sprintf("%s %s  %s %s  %s %s",
+			p.Dim("min"), p.StyleRTT(minD, fmt.Sprintf("%.2fms", *r.Stats.Min)),
+			p.Dim("avg"), p.StyleRTT(avgD, fmt.Sprintf("%.2fms", *r.Stats.Avg)),
+			p.Dim("max"), p.StyleRTT(maxD, fmt.Sprintf("%.2fms", *r.Stats.Max)))
+		fields = append(fields, display.KVField{Label: "Latency", Value: latVal})
+	}
+	if len(r.Timings) > 0 {
+		parts := make([]string, len(r.Timings))
+		for i, t := range r.Timings {
+			d := time.Duration(t.RTT * float64(time.Millisecond))
+			parts[i] = p.StyleRTT(d, fmt.Sprintf("%.2fms", t.RTT))
+		}
+		fields = append(fields, display.KVField{Label: "Samples", Value: strings.Join(parts, "  ")})
 	}
 
-	// Individual timings
-	if len(r.Timings) > 0 {
-		var parts []string
-		for _, t := range r.Timings {
-			parts = append(parts, fmt.Sprintf("%.2fms", t.RTT))
-		}
-		fmt.Fprintf(w, "  Timings: %s\n", strings.Join(parts, " "))
-	}
+	fmt.Fprint(w, display.RenderKVBlock(p, fields))
 }
 
 func formatPingProbeLocation(p *globalping.ProbeInfo) string {

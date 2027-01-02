@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 
+	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/trace"
 	"github.com/spf13/cobra"
 )
@@ -34,6 +35,9 @@ Equivalent to: gtrace <target> --mtu --simple`,
 			return trace.CheckPrivileges()
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cfg.NoColor {
+				display.DisableColors()
+			}
 			cfg.Target = args[0]
 			cfg.Targets = args
 			if cfg.DryRun {

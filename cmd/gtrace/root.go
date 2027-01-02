@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/internal/export"
@@ -821,17 +820,27 @@ func runLocalTraceMultiMTR(ctx context.Context, cmd *cobra.Command, cfg *Config,
 
 // runLocalTraceSimple runs a trace with simple text output.
 func runLocalTraceSimple(ctx context.Context, cmd *cobra.Command, cfg *Config, tracer trace.Tracer, enricher enrich.EnricherInterface, targetIP net.IP) (*hop.TraceResult, error) {
-	// Create renderer
-	renderer := display.NewSimpleRenderer()
+	renderer := display.NewStyledSimpleRenderer(cmd.OutOrStdout(), cfg.NoColor)
 	renderer.ShowDecode = cfg.Decode
 
-	// Print header
-	fmt.Fprintf(cmd.OutOrStdout(), "traceroute to %s (%s), %d hops max, %s protocol\n",
-		cfg.Target, targetIP, cfg.MaxHops, cfg.Protocol)
+	var flags []string
+	if cfg.DiscoverMTU {
+		flags = append(flags, "MTU")
+	}
+	if cfg.DetectNAT {
+		flags = append(flags, "NAT")
+	}
+	if cfg.ECMPFlows > 0 {
+		flags = append(flags, fmt.Sprintf("ECMP:%d", cfg.ECMPFlows))
+	}
+	if cfg.Decode {
+		flags = append(flags, "decode")
+	}
+
+	renderer.RenderHeader(cmd.OutOrStdout(), cfg.Target, targetIP.String(), cfg.Protocol, cfg.MaxHops, flags...)
 
 	// Run trace with real-time output
 	callback := func(h *hop.Hop) {
-		// Enrich the hop before displaying
 		if enricher != nil {
 			enricher.EnrichHop(ctx, h)
 		}
@@ -844,17 +853,7 @@ func runLocalTraceSimple(ctx context.Context, cmd *cobra.Command, cfg *Config, t
 	}
 	result.Target = cfg.Target
 
-	// Print summary
-	if result.ReachedTarget {
-		fmt.Fprintf(cmd.OutOrStdout(), "\nTrace complete: reached %s in %d hops\n",
-			cfg.Target, result.TotalHops())
-	} else {
-		fmt.Fprintf(cmd.OutOrStdout(), "\nTrace complete: %d hops (target not reached)\n",
-			result.TotalHops())
-	}
-	if result.PathMTU > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Path MTU: %d\n", result.PathMTU)
-	}
+	renderer.RenderSummary(cmd.OutOrStdout(), result)
 
 	return result, nil
 }
@@ -919,7 +918,7 @@ func runGlobalPingTraceroute(ctx context.Context, cmd *cobra.Command, cfg *Confi
 	}
 
 	// Create renderer
-	renderer := display.NewSimpleRenderer()
+	renderer := display.NewStyledSimpleRenderer(cmd.OutOrStdout(), cfg.NoColor)
 	renderer.ShowDecode = cfg.Decode
 
 	// Display results from each probe
@@ -929,18 +928,12 @@ func runGlobalPingTraceroute(ctx context.Context, cmd *cobra.Command, cfg *Confi
 		result.Protocol = cfg.Protocol
 		results = append(results, result)
 
-		fmt.Fprintf(cmd.OutOrStdout(), "\n=== From %s ===\n", result.Source)
-		fmt.Fprintf(cmd.OutOrStdout(), "Target: %s (%s)\n\n", cfg.Target, result.TargetIP)
-
+		fmt.Fprintln(cmd.OutOrStdout())
+		renderer.RenderHeader(cmd.OutOrStdout(), cfg.Target, result.TargetIP, cfg.Protocol, cfg.MaxHops, "GlobalPing · "+result.Source)
 		for _, h := range result.Hops {
 			fmt.Fprintln(cmd.OutOrStdout(), renderer.RenderHop(h))
 		}
-
-		if result.ReachedTarget {
-			fmt.Fprintf(cmd.OutOrStdout(), "\nTarget reached in %d hops\n", result.TotalHops())
-		} else {
-			fmt.Fprintf(cmd.OutOrStdout(), "\nTarget not reached (%d hops)\n", result.TotalHops())
-		}
+		renderer.RenderSummary(cmd.OutOrStdout(), result)
 	}
 
 	return results, nil
@@ -994,43 +987,30 @@ func runGlobalPingMTR(ctx context.Context, cmd *cobra.Command, cfg *Config) ([]*
 		return nil, fmt.Errorf("no probe results")
 	}
 
-	// Display MTR results from each probe
+	// Display MTR results from each probe using the unified remote MTR table
+	renderer := display.NewRemoteMTRRenderer(cmd.OutOrStdout(), cfg.NoColor)
 	results := make([]*hop.TraceResult, 0, len(measurement.Results))
 	for _, pr := range measurement.Results {
 		result := pr.ToTraceResult(cfg.Target)
 		result.Protocol = cfg.Protocol
 		results = append(results, result)
 
-		fmt.Fprintf(cmd.OutOrStdout(), "\n=== MTR from %s ===\n", result.Source)
-		fmt.Fprintf(cmd.OutOrStdout(), "Target: %s (%s)\n\n", cfg.Target, result.TargetIP)
-
-		// Display MTR-style header
-		fmt.Fprintf(cmd.OutOrStdout(), "%-3s  %-30s  %6s  %5s  %5s  %8s  %8s  %8s\n",
-			"Hop", "Host", "Loss%", "Sent", "Recv", "Best", "Avg", "Worst")
-
-		// Display each hop with MTR stats
-		for i, mh := range pr.Result.Hops {
-			displayMTRHop(cmd.OutOrStdout(), i+1, &mh)
-		}
-
-		if result.ReachedTarget {
-			fmt.Fprintf(cmd.OutOrStdout(), "\nTarget reached in %d hops\n", result.TotalHops())
-		} else {
-			fmt.Fprintf(cmd.OutOrStdout(), "\nTarget not reached (%d hops)\n", result.TotalHops())
-		}
+		fmt.Fprintln(cmd.OutOrStdout())
+		renderer.RenderProbe(cfg.Target, &pr, result)
 	}
 
 	return results, nil
 }
 
 // fitMTRHostLabel formats host + optional ASN tag within colWidth terminal cells.
+// shortcut: kept for existing TestDisplayMTRHop_* coverage outside the plan's Legacy Tests table; remove when migrating those tests to display.RemoteMTRRenderer.
 func fitMTRHostLabel(host string, asn uint32, colWidth int) string {
 	asnTag := ""
 	if asn > 0 {
 		asnTag = fmt.Sprintf(" [AS%d]", asn)
 	}
-	maxHost := colWidth - lipgloss.Width(asnTag)
-	if maxHost > 0 && lipgloss.Width(host) > maxHost {
+	maxHost := colWidth - display.DisplayWidth(asnTag)
+	if maxHost > 0 && display.DisplayWidth(host) > maxHost {
 		host = display.FitText(host, maxHost)
 	}
 	return display.FitText(host+asnTag, colWidth)
@@ -1166,11 +1146,12 @@ func runCompareMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error 
 
 	fmt.Fprintln(cmd.OutOrStdout())
 
+	noColor := !display.ShouldColor(cmd.OutOrStdout(), cfg.NoColor)
 	var renderErr error
 	if cfg.Graph {
-		renderErr = display.NewGraphRenderer(cmd.OutOrStdout(), cfg.NoColor).Render(sources)
+		renderErr = display.NewGraphRenderer(cmd.OutOrStdout(), noColor).Render(sources)
 	} else {
-		renderer := display.NewCompareRenderer(cmd.OutOrStdout(), cfg.NoColor)
+		renderer := display.NewCompareRenderer(cmd.OutOrStdout(), noColor)
 		renderErr = renderer.RenderAll(sources)
 	}
 	if renderErr != nil {
@@ -1217,7 +1198,8 @@ func runGraphMode(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 	}
 
 	fmt.Fprintln(cmd.OutOrStdout())
-	if err := display.NewGraphRenderer(cmd.OutOrStdout(), cfg.NoColor).Render(sources); err != nil {
+	noColor := !display.ShouldColor(cmd.OutOrStdout(), cfg.NoColor)
+	if err := display.NewGraphRenderer(cmd.OutOrStdout(), noColor).Render(sources); err != nil {
 		return err
 	}
 
@@ -1433,29 +1415,42 @@ func runMonitor(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 
 	// Create monitor
 	mon := monitor.NewMonitor(monCfg)
+	p := display.NewPalette(display.ShouldColor(cmd.OutOrStdout(), cfg.NoColor))
 
 	// Set up change callback
 	mon.SetCallback(func(changes []monitor.Change) {
 		for _, c := range changes {
-			fmt.Fprintf(cmd.OutOrStdout(), "ALERT: %s\n", c.String())
+			fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", p.RedBold("ALERT:"), c.String())
 		}
 	})
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Monitoring %s (%s), interval %v\n",
-		cfg.Target, targetIP, monCfg.Interval)
+	subject := cfg.Target
+	if targetIP.String() != cfg.Target {
+		subject = fmt.Sprintf("%s (%s)", cfg.Target, targetIP)
+	}
+	meta := fmt.Sprintf("interval %v", monCfg.Interval)
+	width := display.TermWidth(cmd.OutOrStdout())
+	if width > 80 {
+		width = 80
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), display.RenderSubcmdHeader(p, "monitor", subject, meta, p.Green("● watching"), width))
+
+	var fields []display.KVField
 	if monCfg.LatencyThreshold > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "  Latency alert threshold: %v\n", monCfg.LatencyThreshold)
+		fields = append(fields, display.KVField{Label: "Latency alert", Value: monCfg.LatencyThreshold.String()})
 	}
 	if monCfg.LossThreshold > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "  Loss alert threshold: %.1f%%\n", monCfg.LossThreshold)
+		fields = append(fields, display.KVField{Label: "Loss alert", Value: fmt.Sprintf("%.1f%%", monCfg.LossThreshold)})
 	}
-	fmt.Fprintln(cmd.OutOrStdout(), "Press Ctrl+C to stop")
+	if kv := display.RenderKVBlock(p, fields); kv != "" {
+		fmt.Fprint(cmd.OutOrStdout(), kv)
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), p.Dim("  Press Ctrl+C to stop"))
 	fmt.Fprintln(cmd.OutOrStdout())
 
 	// Create trace function for monitor
 	traceFn := func(ctx context.Context) (*hop.TraceResult, error) {
 		result, err := tracer.Trace(ctx, targetIP, func(h *hop.Hop) {
-			// Enrich each hop
 			if enricher != nil {
 				enricher.EnrichHop(ctx, h)
 			}
@@ -1464,9 +1459,14 @@ func runMonitor(ctx context.Context, cmd *cobra.Command, cfg *Config) error {
 			return nil, err
 		}
 
-		// Print current trace summary
-		fmt.Fprintf(cmd.OutOrStdout(), "[%s] Trace: %d hops, reached=%v\n",
-			time.Now().Format("15:04:05"), result.TotalHops(), result.ReachedTarget)
+		tick := p.Green("✓")
+		state := "reached"
+		if !result.ReachedTarget {
+			tick = p.Red("✕")
+			state = "not reached"
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "%s %s  %d hops · %s\n",
+			tick, p.Dim("["+time.Now().Format("15:04:05")+"]"), result.TotalHops(), state)
 
 		return result, nil
 	}

@@ -1919,3 +1919,111 @@ func TestRootCommand_NoColorDisablesColors(t *testing.T) {
 		t.Errorf("display.ColorsEnabled() = true, want false after --no-color")
 	}
 }
+
+func TestSubcommands_HaveNoColorFlag(t *testing.T) {
+	cmds := []struct {
+		name string
+		cmd  *cobra.Command
+	}{
+		{"info", NewInfoCmd()},
+		{"ping", NewPingCmd()},
+		{"dns", NewDNSCmd()},
+		{"probes", NewProbesCmd()},
+		{"mtu", NewMTUCmd()},
+	}
+	for _, tc := range cmds {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.cmd.Flags().Lookup("no-color")
+			if f == nil {
+				t.Fatalf("%s subcommand missing --no-color flag", tc.name)
+			}
+			if f.DefValue != "false" {
+				t.Errorf("%s --no-color default = %q, want false", tc.name, f.DefValue)
+			}
+		})
+	}
+}
+
+func TestRunGlobalPingMTR_UsesUnifiedGtraceHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "mtr-1", "probesCount": 1})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "mtr-1",
+			"type":   "mtr",
+			"status": "finished",
+			"results": []map[string]any{
+				{
+					"probe": map[string]any{
+						"city":    "Paris",
+						"country": "FR",
+						"network": "OVH SAS",
+						"asn":     16276,
+					},
+					"result": map[string]any{
+						"status":          "finished",
+						"resolvedAddress": "8.8.8.8",
+						"hops": []map[string]any{
+							{
+								"resolvedAddress":  "51.89.217.252",
+								"resolvedHostname": "vl20.rbx-g1.ovh.net",
+								"asn":              []uint32{16276},
+								"stats":            map[string]any{"total": 3, "rcv": 3, "loss": 0, "min": 0.5, "avg": 0.6, "max": 0.8},
+							},
+							{
+								"resolvedAddress":  "8.8.8.8",
+								"resolvedHostname": "dns.google",
+								"asn":              []uint32{15169},
+								"stats":            map[string]any{"total": 3, "rcv": 3, "loss": 0, "min": 4.8, "avg": 5.1, "max": 5.4},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	origClient := newGlobalPingClient
+	newGlobalPingClient = func(w io.Writer, apiKey string) *globalping.Client {
+		c := globalping.NewClient(apiKey)
+		c.SetBaseURL(srv.URL)
+		return c
+	}
+	defer func() { newGlobalPingClient = origClient }()
+
+	cmd := NewRootCmd("dev")
+	buf := new(bytes.Buffer)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	cfg := &Config{
+		Target:   "dns.google",
+		From:     "Paris",
+		Protocol: "icmp",
+		NoColor:  true,
+	}
+
+	results, err := runGlobalPingMTR(context.Background(), cmd, cfg)
+	if err != nil {
+		t.Fatalf("runGlobalPingMTR failed: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	out := buf.String()
+	if strings.Contains(out, "=== MTR from") {
+		t.Errorf("remote MTR CLI still contains legacy '=== MTR from':\n%s", out)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Errorf("remote MTR CLI with --no-color emitted ANSI:\n%q", out)
+	}
+	for _, want := range []string{"gtrace", "dns.google", "8.8.8.8", "GlobalPing MTR", "Paris", "AS16276", "AS15169", "✓ 2 hops"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("remote MTR CLI missing %q:\n%s", want, out)
+		}
+	}
+}
