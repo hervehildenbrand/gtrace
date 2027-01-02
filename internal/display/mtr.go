@@ -940,12 +940,15 @@ func renderMTRHelpLines(p Palette, w int, splitMode bool) []string {
 		{"q", "Quit (Ctrl+C also quits)"},
 	}
 
-	lines := make([]string, 0, len(keyRows)+6)
+	lines := make([]string, 0, len(keyRows)+8)
 	lines = append(lines, clipANSILine(p.Bold("Keys"), w))
 	for _, kr := range keyRows {
 		pad := strings.Repeat(" ", 5-DisplayWidth(kr.key))
-		line := "  " + p.Cyan(kr.key) + pad + "  " + kr.desc
-		lines = append(lines, clipANSILine(line, w))
+		descLines := wrapPlain(kr.desc, w-9)
+		lines = append(lines, clipANSILine("  "+p.Cyan(kr.key)+pad+"  "+descLines[0], w))
+		for _, cont := range descLines[1:] {
+			lines = append(lines, clipANSILine("         "+cont, w))
+		}
 	}
 
 	lines = append(lines, "")

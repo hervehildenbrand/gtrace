@@ -268,3 +268,42 @@ func TestRenderHelp_DisablesColorOnNonTTYBuffer(t *testing.T) {
 		t.Errorf("RenderHelp missing expected sections:\n%s", got)
 	}
 }
+
+func TestFormatHelp_EmptyExamplesAndLongGroupTitle(t *testing.T) {
+	doc := HelpDoc{
+		CommandPath: "",
+		Summary:     "Edge cases",
+		Groups: []HelpGroup{
+			{
+				Title: "Very Long Flag Section Title Exceeding Forty Columns Easily",
+				Flags: []HelpFlag{{Long: "foo", Usage: "Foo option"}},
+			},
+		},
+		Examples: []HelpExample{
+			{Command: "   ", Comment: "ignored blank command"},
+		},
+	}
+
+	got := FormatHelp(doc, NewPalette(true), 40)
+	if strings.Contains(StripANSI(got), "Examples") {
+		t.Errorf("whitespace-only Examples should not emit dangling Examples header:\n%s", StripANSI(got))
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(got, "\n"), "\n") {
+		if dw := DisplayWidth(line); dw > 40 {
+			t.Errorf("line %d width = %d > 40: %q", i, dw, StripANSI(line))
+		}
+	}
+
+	// Untrimmed example commands and comments should align using trimmed widths.
+	doc2 := HelpDoc{
+		Summary: "Trimmed examples",
+		Examples: []HelpExample{
+			{Command: "   gtrace 8.8.8.8   ", Comment: "  Live trace  "},
+			{Command: "gtrace 1.1.1.1", Comment: "Second"},
+		},
+	}
+	got2 := FormatHelp(doc2, NewPalette(false), 80)
+	if !strings.Contains(got2, "  gtrace 8.8.8.8  # Live trace") {
+		t.Errorf("expected trimmed example alignment, got:\n%s", got2)
+	}
+}

@@ -59,8 +59,11 @@ func buildHelpDoc(cmd *cobra.Command) display.HelpDoc {
 		cmdPath = strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
 	}
 
-	usage := []string{cmd.UseLine()}
-	if isRoot && cmd.HasAvailableSubCommands() {
+	var usage []string
+	if cmd.Runnable() || !cmd.HasAvailableSubCommands() {
+		usage = append(usage, cmd.UseLine())
+	}
+	if cmd.HasAvailableSubCommands() {
 		usage = append(usage, cmd.CommandPath()+" <command> [flags]")
 	}
 

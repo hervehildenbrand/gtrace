@@ -100,10 +100,7 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 			}
 			m.mu.Unlock()
 		case "p":
-			m.mu.RLock()
-			helpOpen := m.showHelp
-			m.mu.RUnlock()
-			if helpOpen {
+			if m.isHelpOpen() {
 				return false
 			}
 			newPaused := false
@@ -121,10 +118,7 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 				model.mu.Unlock()
 			}
 		case "r":
-			m.mu.RLock()
-			helpOpen := m.showHelp
-			m.mu.RUnlock()
-			if helpOpen {
+			if m.isHelpOpen() {
 				return false
 			}
 			for _, model := range m.models {
@@ -133,10 +127,7 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 				model.mu.Unlock()
 			}
 		case "n":
-			m.mu.RLock()
-			helpOpen := m.showHelp
-			m.mu.RUnlock()
-			if helpOpen {
+			if m.isHelpOpen() {
 				return false
 			}
 			for _, model := range m.models {
@@ -145,10 +136,7 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 				model.mu.Unlock()
 			}
 		case "e":
-			m.mu.RLock()
-			helpOpen := m.showHelp
-			m.mu.RUnlock()
-			if helpOpen {
+			if m.isHelpOpen() {
 				return false
 			}
 			for _, model := range m.models {
@@ -229,6 +217,12 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 	}
 
 	return false
+}
+
+func (m *SplitMTRModel) isHelpOpen() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.showHelp
 }
 
 // Completed reports whether all targets finished cleanly without user quit or error.

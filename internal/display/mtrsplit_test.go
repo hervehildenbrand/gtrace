@@ -574,9 +574,9 @@ func TestSplitMTRModel_HelpOverlayToggleDismissAndIsolation(t *testing.T) {
 		sm.pausedAtomic = &paused
 		sm.HandleEvent(MultiProbeResultMsg{
 			TargetIndex: 0,
-			Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.10"), RTT: 5 * time.Millisecond, Enrichment: hop.Enrichment{Hostname: "alpha-hop.example"}},
+			Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 5 * time.Millisecond, Enrichment: hop.Enrichment{Hostname: "alpha-hop.example"}},
 		})
-		sm.HandleEvent(MultiCycleCompleteMsg{TargetIndex: 0, Cycle: 1, Reached: true})
+		sm.HandleEvent(MultiCycleCompleteMsg{TargetIndex: 0, Cycle: 1, Reached: false})
 		sm.HandleEvent(MultiProbeResultMsg{
 			TargetIndex: 1,
 			Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("198.51.100.10"), RTT: 7 * time.Millisecond, Enrichment: hop.Enrichment{Hostname: "beta-hop.example"}},
@@ -627,12 +627,19 @@ func TestSplitMTRModel_HelpOverlayToggleDismissAndIsolation(t *testing.T) {
 		t.Error("displayMode or showECMP mutated while split help was open")
 	}
 
+	// Background probing continues accumulating while split help is open.
+	sm.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe:       ProbeResultMsg{TTL: 2, IP: net.ParseIP("192.0.2.10"), RTT: 9 * time.Millisecond, Enrichment: hop.Enrichment{Hostname: "alpha-hop2.example"}},
+	})
+	sm.HandleEvent(MultiCycleCompleteMsg{TargetIndex: 0, Cycle: 2, Reached: true})
+
 	// Dismiss with 'h', reopen with '?', dismiss with 'esc'.
 	if quit := sm.HandleEvent(KeyEvent{Key: "h"}); quit {
 		t.Fatal("'h' should close split help without quitting")
 	}
-	if v := sm.View(); !strings.Contains(v, "alpha-hop.example") || strings.Contains(v, "? close help") {
-		t.Errorf("'h' should restore split tables:\n%s", v)
+	if v := sm.View(); !strings.Contains(v, "alpha-hop.example") || !strings.Contains(v, "alpha-hop2.example") || !strings.Contains(v, "2c ·") || strings.Contains(v, "? close help") {
+		t.Errorf("'h' should restore split tables with updates accumulated while help was open:\n%s", v)
 	}
 	sm.HandleEvent(KeyEvent{Key: "?"})
 	if quit := sm.HandleEvent(KeyEvent{Key: "esc"}); quit {
@@ -711,6 +718,12 @@ func TestSplitMTRModel_HelpOverlayToggleDismissAndIsolation(t *testing.T) {
 				}
 				if dw := DisplayWidth(line); dw > width {
 					t.Errorf("width=%d noColor=%v line %d DisplayWidth = %d > %d: %q", width, noColor, i, dw, width, StripANSI(line))
+				}
+			}
+			plain := StripANSI(view)
+			for _, word := range []string{"targets", "both)", "Ctrl+C"} {
+				if !strings.Contains(plain, word) {
+					t.Errorf("width=%d noColor=%v clipped split key description word %q:\n%s", width, noColor, word, plain)
 				}
 			}
 		}

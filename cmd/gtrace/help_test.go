@@ -119,6 +119,11 @@ func TestCLIHelp_AllSubcommandsRenderUnifiedHeader(t *testing.T) {
 					t.Errorf("%v missing %q:\n%s", tc.args, want, out)
 				}
 			}
+			if tc.name == "completion" {
+				if !strings.Contains(out, "gtrace completion <command> [flags]") {
+					t.Errorf("completion --help Usage should include '<command>':\n%s", out)
+				}
+			}
 			if tc.name == "dns" || tc.name == "help dns" {
 				if !strings.Contains(out, "8.8.8.8") {
 					t.Errorf("%v should cite 8.8.8.8:\n%s", tc.args, out)
@@ -132,21 +137,42 @@ func TestCLIHelp_AllSubcommandsRenderUnifiedHeader(t *testing.T) {
 }
 
 func TestCLIHelp_NoColorFlagAndEnvSuppressColor(t *testing.T) {
-	t.Run("--no-color flag", func(t *testing.T) {
-		cmd := SetupCmd("0.19.0")
-		var outBuf bytes.Buffer
-		cmd.SetOut(&outBuf)
-		cmd.SetErr(&outBuf)
-		cmd.SetArgs([]string{"--no-color", "--help"})
+	t.Run("--no-color flag wiring across help and error paths", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			args        []string
+			wantErr     bool
+			wantNoColor bool
+		}{
+			{"root default", []string{"--help"}, false, false},
+			{"root before help", []string{"--no-color", "--help"}, false, true},
+			{"root after help", []string{"--help", "--no-color"}, false, true},
+			{"subcmd before help", []string{"dns", "--no-color", "--help"}, false, true},
+			{"root error with flag", []string{"--no-color", "--simple"}, true, true},
+			{"subcmd error with flag", []string{"info", "--no-color"}, true, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := SetupCmd("0.19.0")
+				var outBuf, errBuf bytes.Buffer
+				cmd.SetOut(&outBuf)
+				cmd.SetErr(&errBuf)
+				cmd.SetArgs(tc.args)
 
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("--no-color --help failed: %v", err)
-		}
-		if strings.Contains(outBuf.String(), "\x1b[") {
-			t.Errorf("--no-color --help emitted ANSI escapes:\n%q", outBuf.String())
-		}
-		if !strings.Contains(outBuf.String(), "Probing") {
-			t.Errorf("--no-color --help missing grouped flags:\n%s", outBuf.String())
+				executedCmd, err := cmd.ExecuteC()
+				if tc.wantErr && err == nil {
+					t.Fatalf("%v expected error, got nil", tc.args)
+				}
+				if !tc.wantErr && err != nil {
+					t.Fatalf("%v unexpected error: %v", tc.args, err)
+				}
+				if got := flagBoolValue(executedCmd, "no-color"); got != tc.wantNoColor {
+					t.Errorf("%v flagBoolValue(executedCmd, \"no-color\") = %v, want %v", tc.args, got, tc.wantNoColor)
+				}
+				if strings.Contains(outBuf.String(), "\x1b[") {
+					t.Errorf("%v emitted ANSI escapes:\n%q", tc.args, outBuf.String())
+				}
+			})
 		}
 	})
 
@@ -163,6 +189,22 @@ func TestCLIHelp_NoColorFlagAndEnvSuppressColor(t *testing.T) {
 		}
 		if strings.Contains(outBuf.String(), "\x1b[") {
 			t.Errorf("NO_COLOR=1 --help emitted ANSI escapes:\n%q", outBuf.String())
+		}
+	})
+
+	t.Run("TERM=dumb env", func(t *testing.T) {
+		t.Setenv("TERM", "dumb")
+		cmd := SetupCmd("0.19.0")
+		var outBuf bytes.Buffer
+		cmd.SetOut(&outBuf)
+		cmd.SetErr(&outBuf)
+		cmd.SetArgs([]string{"--help"})
+
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("TERM=dumb --help failed: %v", err)
+		}
+		if strings.Contains(outBuf.String(), "\x1b[") {
+			t.Errorf("TERM=dumb --help emitted ANSI escapes:\n%q", outBuf.String())
 		}
 	})
 }

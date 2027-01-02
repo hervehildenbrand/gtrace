@@ -1398,6 +1398,13 @@ func TestMTRModel_HelpOverlayWidthAndHeightBounds(t *testing.T) {
 					t.Errorf("width=%d noColor=%v line %d DisplayWidth = %d > %d: %q", width, noColor, i, dw, width, StripANSI(line))
 				}
 			}
+			// Even at 40 columns, key descriptions wrap cleanly instead of clipping words.
+			plain := StripANSI(view)
+			for _, word := range []string{"hostname", "IP", "both)", "ECMP", "Ctrl+C"} {
+				if !strings.Contains(plain, word) {
+					t.Errorf("width=%d noColor=%v clipped key description word %q:\n%s", width, noColor, word, plain)
+				}
+			}
 		}
 	}
 }

@@ -111,8 +111,8 @@ func FormatHelp(doc HelpDoc, p Palette, width int) string {
 	}
 
 	// Examples.
-	if len(doc.Examples) > 0 {
-		sections = append(sections, formatHelpExamples(doc.Examples, p, width))
+	if exSection := formatHelpExamples(doc.Examples, p, width); exSection != "" {
+		sections = append(sections, exSection)
 	}
 
 	// Footer.
@@ -284,7 +284,7 @@ func flagDescriptionTokens(f HelpFlag) []styledWord {
 }
 
 func formatHelpGroup(g HelpGroup, p Palette, width, specColWidth int) string {
-	lines := []string{p.Bold(g.Title)}
+	lines := []string{clipANSILine(p.Bold(g.Title), width)}
 	hasShort := groupHasShort(g.Flags)
 	inlineCol := specColWidth + 2
 	canInline := inlineCol+minHelpDescWidth <= width
@@ -329,36 +329,40 @@ func formatHelpGroup(g HelpGroup, p Palette, width, specColWidth int) string {
 }
 
 func formatHelpExamples(examples []HelpExample, p Palette, width int) string {
+	normalized := make([]HelpExample, 0, len(examples))
 	maxCmd := 0
 	for _, ex := range examples {
-		if ex.Comment == "" {
+		cmd := strings.TrimSpace(ex.Command)
+		if cmd == "" {
 			continue
 		}
-		if w := DisplayWidth(ex.Command); w > maxCmd {
-			maxCmd = w
+		comment := strings.TrimSpace(ex.Comment)
+		normalized = append(normalized, HelpExample{Command: cmd, Comment: comment})
+		if comment != "" {
+			if w := DisplayWidth(cmd); w > maxCmd {
+				maxCmd = w
+			}
 		}
 	}
+	if len(normalized) == 0 {
+		return ""
+	}
+
 	inlineCol := 2 + maxCmd + 2
 	canInline := maxCmd > 0 && inlineCol+minHelpDescWidth <= width
 
 	lines := []string{p.Bold("Examples")}
-	for _, ex := range examples {
-		cmd := strings.TrimSpace(ex.Command)
-		comment := strings.TrimSpace(ex.Comment)
-		if cmd == "" {
-			continue
-		}
-
-		cmdW := DisplayWidth(cmd)
-		if comment == "" {
-			lines = append(lines, wrapIndentedPlain(cmd, 2, 4, width)...)
+	for _, ex := range normalized {
+		cmdW := DisplayWidth(ex.Command)
+		if ex.Comment == "" {
+			lines = append(lines, wrapIndentedPlain(ex.Command, 2, 4, width)...)
 			continue
 		}
 
 		if canInline && cmdW <= maxCmd {
-			commentLines := wrapPlain(comment, width-inlineCol-2)
+			commentLines := wrapPlain(ex.Comment, width-inlineCol-2)
 			pad := strings.Repeat(" ", maxCmd-cmdW)
-			lines = append(lines, "  "+cmd+pad+"  "+p.Dim("# "+commentLines[0]))
+			lines = append(lines, "  "+ex.Command+pad+"  "+p.Dim("# "+commentLines[0]))
 			contIndent := strings.Repeat(" ", inlineCol)
 			for _, cont := range commentLines[1:] {
 				lines = append(lines, contIndent+p.Dim("  "+cont))
@@ -366,8 +370,8 @@ func formatHelpExamples(examples []HelpExample, p Palette, width int) string {
 			continue
 		}
 
-		lines = append(lines, wrapIndentedPlain(cmd, 2, 4, width)...)
-		for i, cl := range wrapPlain(comment, width-6) {
+		lines = append(lines, wrapIndentedPlain(ex.Command, 2, 4, width)...)
+		for i, cl := range wrapPlain(ex.Comment, width-6) {
 			prefix := "    "
 			if i == 0 {
 				lines = append(lines, prefix+p.Dim("# "+cl))
@@ -386,77 +390,27 @@ func wrapIndentedPlain(text string, firstIndent, contIndent, width int) []string
 	if contIndent < 0 {
 		contIndent = 0
 	}
-	availFirst := width - firstIndent
-	if availFirst < 1 {
-		availFirst = 1
-	}
-	if DisplayWidth(text) <= availFirst {
-		return []string{strings.Repeat(" ", firstIndent) + text}
-	}
-	availCont := width - contIndent
-	if availCont < 1 {
-		availCont = 1
-	}
-
-	words := strings.Fields(text)
-	var out []string
-	var cur strings.Builder
-	curW := 0
-	first := true
-	limit := availFirst
-
-	flush := func() {
+	lines := wrapWords(text, width-firstIndent, width-contIndent)
+	for i, l := range lines {
 		indent := contIndent
-		if first {
+		if i == 0 {
 			indent = firstIndent
-			first = false
-			limit = availCont
 		}
-		out = append(out, strings.Repeat(" ", indent)+cur.String())
-		cur.Reset()
-		curW = 0
+		lines[i] = strings.Repeat(" ", indent) + l
 	}
-
-	for _, word := range words {
-		for _, chunk := range splitLongToken(word, limit) {
-			cw := DisplayWidth(chunk)
-			if curW == 0 {
-				cur.WriteString(chunk)
-				curW = cw
-				continue
-			}
-			if curW+1+cw <= limit {
-				cur.WriteByte(' ')
-				cur.WriteString(chunk)
-				curW += 1 + cw
-				continue
-			}
-			flush()
-			// Re-split if the continuation line has a smaller width than the first.
-			if cw > limit {
-				parts := splitLongToken(chunk, limit)
-				for idx, part := range parts {
-					cur.WriteString(part)
-					curW = DisplayWidth(part)
-					if idx < len(parts)-1 {
-						flush()
-					}
-				}
-			} else {
-				cur.WriteString(chunk)
-				curW = cw
-			}
-		}
-	}
-	if curW > 0 {
-		flush()
-	}
-	return out
+	return lines
 }
 
 func wrapPlain(text string, maxWidth int) []string {
-	if maxWidth < 1 {
-		maxWidth = 1
+	return wrapWords(text, maxWidth, maxWidth)
+}
+
+func wrapWords(text string, firstWidth, contWidth int) []string {
+	if firstWidth < 1 {
+		firstWidth = 1
+	}
+	if contWidth < 1 {
+		contWidth = 1
 	}
 	words := strings.Fields(text)
 	if len(words) == 0 {
@@ -465,24 +419,40 @@ func wrapPlain(text string, maxWidth int) []string {
 	var out []string
 	var cur strings.Builder
 	curW := 0
+	limit := firstWidth
+
+	flush := func() {
+		out = append(out, cur.String())
+		cur.Reset()
+		curW = 0
+		limit = contWidth
+	}
+
 	for _, word := range words {
-		for _, chunk := range splitLongToken(word, maxWidth) {
-			cw := DisplayWidth(chunk)
-			if curW == 0 {
-				cur.WriteString(chunk)
-				curW = cw
-				continue
-			}
-			if curW+1+cw <= maxWidth {
-				cur.WriteByte(' ')
-				cur.WriteString(chunk)
-				curW += 1 + cw
-				continue
-			}
-			out = append(out, cur.String())
-			cur.Reset()
+		ww := DisplayWidth(word)
+		if curW > 0 && curW+1+ww <= limit {
+			cur.WriteByte(' ')
+			cur.WriteString(word)
+			curW += 1 + ww
+			continue
+		}
+		if curW > 0 {
+			flush()
+		}
+		if ww <= limit {
+			cur.WriteString(word)
+			curW = ww
+			continue
+		}
+		rem := word
+		for len(rem) > 0 {
+			chunk := splitLongToken(rem, limit)[0]
 			cur.WriteString(chunk)
-			curW = cw
+			curW = DisplayWidth(chunk)
+			rem = rem[len(chunk):]
+			if len(rem) > 0 {
+				flush()
+			}
 		}
 	}
 	if curW > 0 {
