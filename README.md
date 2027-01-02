@@ -39,7 +39,7 @@ Advanced network path analysis tool combining local traceroute with GlobalPing's
 - **NAT Detection**: Identify NAT devices along the path via response TTL analysis
 - **Path MTU Discovery**: Active per-hop MTU discovery (tracepath-style) with PMTUD black-hole detection
 - **Rich Enrichment**: ASN lookup, reverse DNS, geolocation, IX detection
-- **MTR Mode**: Continuous monitoring with real-time statistics including latency jitter (StdDev)
+- **MTR Mode**: Lightweight inline continuous monitoring that preserves scrollback, adapts columns to terminal width, uses terminal-native semantic colors (dark and light theme safe), and tracks latency jitter (StdDev)
 - **GlobalPing Integration**: Run traces from 500+ global probe locations
 - **Export Formats**: JSON, CSV, and text output
 - **MCP Server**: Expose all tools to AI assistants (Claude Code, Cursor, etc.) via Model Context Protocol
@@ -135,7 +135,7 @@ sudo gtrace -6 google.com --compare --from Paris
 | `--packets` | Probes per hop | 3 |
 | `--timeout` | Per-hop timeout | 500ms |
 | `--simple` | Simple output (no TUI) | false |
-| `--no-color` | Disable ANSI colors (applies to MTR TUI, `--compare`, and `--graph`) | false |
+| `--no-color` | Disable ANSI colors across all standalone modes and subcommands (also auto-disabled when piped, with `NO_COLOR`, or `TERM=dumb`) | false |
 | `--graph` | Render path graph after trace (no TUI) | false |
 | `-D, --decode` | Decode transport headers from ICMP error bodies | false |
 | `--dry-run` | Validate args without running trace | false |
@@ -170,14 +170,16 @@ Deprecated flags kept runnable with warnings: `--view` (compare mode automatical
 
 Monitor mode uses `--interval` with a default of `10s` when omitted, and fires threshold alerts once per crossing until recovery.
 
+Live MTR renders inline below your command without wiping scrollback and leaves the final table behind on exit. Columns adapt automatically to terminal width (`<96` narrow, `96–135` standard, `>=136` wide with AS organization and location), and multi-target split view stacks targets vertically when panes would fall below 46 columns.
+
 **Keyboard shortcuts in MTR mode (single-target and split-pane):**
-- `p` - Pause/Resume probing (shows `PAUSED`)
+- `p` - Pause/Resume probing (shows `⏸ paused`)
 - `r` - Reset statistics and cycle counter (keeps cached hostnames)
-- `n` - Cycle DNS / IP / Both display modes
+- `n` - Cycle `host:dns` / `host:ip` / `host:both` display modes
 - `e` - Expand/collapse ECMP sub-rows
 - `q` - Quit
 
-MTR rows also display `[NAT]` when NAT is detected and `[MTU:N]` (`[MTU:N!]` for a PMTUD black hole) when per-hop MTU discovery is enabled.
+MTR rows display terminal-native semantic colors (`<50ms` green, `50–150ms` yellow, `>=150ms` red) and compact diagnostic notes including `NAT`, `MPLS`, `RL?`, `ECMP×N`, and `MTU N` (`MTU N!` for a PMTUD black hole).
 
 ### GlobalPing Integration
 
@@ -212,10 +214,10 @@ Use `gtrace probes` to discover probes; `--tag` uses case-insensitive substring 
 | Command | Description |
 |---------|-------------|
 | `gtrace mtu <target>` | Per-hop Path MTU Discovery (`--protocol icmp\|udp`, `-4`/`-6`, `--max-hops`, `--timeout`, `-o`, `--offline`, `--no-color`) |
-| `gtrace probes [keyword]` | Discover GlobalPing probes (`--country`, `--city`, `--asn`, `--network`, `--tag`, `--limit`, `--api-key`, `--json`) |
-| `gtrace ping <target>` | Distributed ICMP/TCP ping via GlobalPing (`--from`, `--protocol`, `--port`, `--packets`, `-4`/`-6`, `--api-key`, `--json`) |
-| `gtrace dns <domain>` | Distributed DNS lookup via GlobalPing (`--from`, `--type`, `--resolver`, `--port`, `--protocol`, `--trace`, `-4`/`-6`, `--api-key`, `--json`) |
-| `gtrace info <ip-or-hostname>` | Look up ASN, prefix, country, and rDNS (`-4`/`-6`, `--json`) |
+| `gtrace probes [keyword]` | Discover GlobalPing probes (`--country`, `--city`, `--asn`, `--network`, `--tag`, `--limit`, `--api-key`, `--json`, `--no-color`) |
+| `gtrace ping <target>` | Distributed ICMP/TCP ping via GlobalPing (`--from`, `--protocol`, `--port`, `--packets`, `-4`/`-6`, `--api-key`, `--json`, `--no-color`) |
+| `gtrace dns <domain>` | Distributed DNS lookup via GlobalPing (`--from`, `--type`, `--resolver`, `--port`, `--protocol`, `--trace`, `-4`/`-6`, `--api-key`, `--json`, `--no-color`) |
+| `gtrace info <ip-or-hostname>` | Look up ASN, prefix, country, and rDNS (`-4`/`-6`, `--json`, `--no-color`) |
 | `gtrace mcp` | Start MCP server over stdio (`--api-key` or `GLOBALPING_API_KEY`) |
 | `gtrace upgrade` | Upgrade gtrace to the latest release (`--force`) |
 
@@ -244,8 +246,8 @@ sudo gtrace www.internet2.edu --simple
 
 Output shows MPLS labels on backbone hops:
 ```
- 8  129.250.2.106  [AS2914]  202ms  [MPLS: L=309833 E=0 S=1 TTL=1]
- 9  129.250.6.6    [AS2914]  79ms   [MPLS: L=36001 E=0 S=1 TTL=1]
+ 8  129.250.2.106                             AS2914   202.00ms                  MPLS L=309833
+ 9  129.250.6.6                               AS2914   79.00ms                   MPLS L=36001
 ```
 
 ### Detect Load Balancing (ECMP)
@@ -260,7 +262,7 @@ sudo gtrace google.com --simple --protocol udp --ecmp-flows 8
 
 Multiple IPs at the same hop indicate ECMP:
 ```
- 6  72.14.202.232  72.14.205.190  193.251.255.104  72.14.204.184  [AS15169]  3.44ms
+ 6  72.14.202.232 72.14.205.190 193.251.255.104 72.14.204.184 AS15169  3.44ms
 ```
 
 ### Detect NAT Devices
@@ -271,8 +273,8 @@ sudo gtrace 8.8.8.8 --simple --detect-nat
 
 NAT devices are identified by TTL anomalies in ICMP responses:
 ```
- 3  10.0.0.1  [AS3215]  5.42ms 4.89ms 5.01ms  [NAT]
- 7  72.14.236.73  [AS15169]  8.21ms 7.98ms 8.44ms  [NAT]
+ 3  10.0.0.1                                  AS3215   5.42ms 4.89ms 5.01ms      NAT
+ 7  72.14.236.73                              AS15169  8.21ms 7.98ms 8.44ms      NAT
 ```
 
 ### Path MTU Discovery
@@ -290,21 +292,20 @@ probe until the path is measured. Works with `--protocol icmp` (default)
 and `udp`; TCP SYN probes have a fixed size and are not supported.
 
 ```
- 1  192.168.1.1  0.87ms  [MTU:1500]
- 2  80.10.255.25  [AS3215]  1.57ms  [MTU:1500]
- 3  10.20.0.1  [AS3215]  5.42ms  [MTU:1400]
-
-Trace complete: reached 8.8.8.8 in 9 hops
-Path MTU: 1400
+ 1  192.168.1.1                               priv     0.87ms                    MTU 1500
+ 2  80.10.255.25                              AS3215   1.57ms                    MTU 1500
+ 3  10.20.0.1                                 AS3215   5.42ms                    MTU 1400
+──────────────────────────────────────────────────────────────────────────────────────────────
+✓ Reached 8.8.8.8 in 9 hops  ·  Path MTU: 1400
 ```
 
 When a hop silently drops oversized packets without sending ICMP feedback
 (a PMTUD black hole - the classic cause of hanging TLS handshakes and
 stuck downloads), gtrace binary-searches the boundary and flags it:
 ```
- 4  203.0.113.9  12.10ms  [MTU:1400 blackhole]
+ 4  203.0.113.9                                        12.10ms                   MTU 1400 blackhole
 ```
-The TUI shows the same as a compact `[MTU:1400!]` marker.
+Live MTR shows the same as a compact `MTU 1400!` marker.
 
 ### IPv6 Traceroute
 
@@ -357,7 +358,7 @@ sudo gtrace 8.8.8.8 --compare --from Paris
 sudo gtrace 8.8.8.8 --compare --from "Paris;Tokyo"
 ```
 
-For up to 3 sources, `--compare` renders a unified multi-column table (`Hop │ Local │ Paris, FR, OVH SAS │ ...`). For 4 or more sources, it renders each source in its own stacked bordered box. Column headers show the actual probe location (e.g., `"Paris, FR, OVH SAS"`). Use `-o` to export all compared traces.
+For up to 3 sources, `--compare` renders a unified multi-column table (`# │ ● Local │ ● Paris, FR, OVH SAS │ ...`) with `◉` marking shared routers and semantic latency colors. For 4 or more sources, it renders each source in its own stacked bordered box. Column headers show the actual probe location (e.g., `"Paris, FR, OVH SAS"`). Use `-o` to export all compared traces.
 
 ## MCP Server (AI Integration)
 
@@ -436,7 +437,7 @@ gtrace/
 ├── cmd/gtrace/          # CLI entry point
 ├── internal/
 │   ├── trace/           # Traceroute engines (ICMP, UDP, TCP)
-│   ├── display/         # TUI and simple output renderers
+│   ├── display/         # Inline live MTR and unified terminal renderers
 │   ├── enrich/          # ASN, geo, rDNS enrichment
 │   ├── export/          # JSON, CSV, text exporters
 │   ├── globalping/      # GlobalPing API client

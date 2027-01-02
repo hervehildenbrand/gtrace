@@ -8,10 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
-	"golang.org/x/term"
 )
 
 // graphNode is one router (or synthetic source / timeout placeholder) in the
@@ -412,19 +410,18 @@ func orderNodes(g *pathGraph) []string {
 // git-log --graph style: one row per router, lane glyphs on the left.
 type GraphRenderer struct {
 	writer    io.Writer
-	noColor   bool
+	palette   Palette
 	termWidth int
 }
 
 // NewGraphRenderer creates a renderer with terminal width detection.
 func NewGraphRenderer(w io.Writer, noColor bool) *GraphRenderer {
-	width := 80
-	if f, ok := w.(*os.File); ok {
-		if tw, _, err := term.GetSize(int(f.Fd())); err == nil && tw > 0 {
-			width = tw
-		}
+	enabled := !noColor && ColorsEnabled() && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	return &GraphRenderer{
+		writer:    w,
+		palette:   NewPalette(enabled),
+		termWidth: TermWidth(w),
 	}
-	return &GraphRenderer{writer: w, noColor: noColor, termWidth: width}
 }
 
 // laneCell is one 2-column glyph cell of a rendered row.
@@ -693,10 +690,10 @@ func nodeText(n *graphNode, g *pathGraph, nSources int) string {
 // paint applies the source's lane color unless colors are off or the
 // element is shared/neutral (src < 0).
 func (r *GraphRenderer) paint(s string, src int) string {
-	if r.noColor || src < 0 {
+	if !r.palette.Enabled || src < 0 {
 		return s
 	}
-	return lipgloss.NewStyle().Foreground(sourceColors[src%len(sourceColors)]).Render(s)
+	return r.palette.Source(src, s)
 }
 
 // truncateText cuts text to max display columns, ending with "...".
@@ -704,11 +701,10 @@ func truncateText(text string, max int) string {
 	if max < 10 {
 		max = 10
 	}
-	if runeDisplayWidth(text) <= max {
+	if DisplayWidth(text) <= max {
 		return text
 	}
-	runes := []rune(text)
-	return string(runes[:max-3]) + "..."
+	return strings.TrimRight(FitText(text, max), " ")
 }
 
 // Render draws a DAG for one or more trace results.

@@ -209,12 +209,31 @@ func TestFormatInfoText_AlignedColumns(t *testing.T) {
 	}
 
 	output := formatInfoText(result)
-	lines := strings.Split(strings.TrimSpace(output), "\n")
+	if strings.Contains(output, " : ") {
+		t.Errorf("expected no legacy ' : ' separator, got:\n%s", output)
+	}
+	if !strings.Contains(output, "gtrace info") {
+		t.Errorf("expected unified 'gtrace info' header, got:\n%s", output)
+	}
 
-	// All lines should have " : " separator with consistent alignment
-	for _, line := range lines {
-		if !strings.Contains(line, " : ") {
-			t.Errorf("expected line to contain ' : ' separator, got: %q", line)
+	// Verify all key-value rows align their value column identically.
+	var kvLines []string
+	for _, line := range strings.Split(output, "\n") {
+		if strings.HasPrefix(line, "  ") && strings.TrimSpace(line) != "" {
+			kvLines = append(kvLines, line)
+		}
+	}
+	if len(kvLines) != 4 {
+		t.Fatalf("expected 4 KV lines, got %d:\n%s", len(kvLines), output)
+	}
+	wantValues := []string{"8.8.8.8", "dns.google", "AS15169", "GOOGLE"}
+	firstCol := strings.Index(kvLines[0], wantValues[0])
+	if firstCol <= 0 {
+		t.Fatalf("could not locate first value %q in %q", wantValues[0], kvLines[0])
+	}
+	for i, val := range wantValues {
+		if col := strings.Index(kvLines[i], val); col != firstCol {
+			t.Errorf("row %d value %q starts at col %d, want %d (line=%q)", i, val, col, firstCol, kvLines[i])
 		}
 	}
 }

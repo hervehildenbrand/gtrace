@@ -380,7 +380,7 @@ func TestGraphRenderer_NarrowWidth_TruncatesRows(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	for _, line := range strings.Split(buf.String(), "\n") {
-		if w := runeDisplayWidth(line); w > 40 {
+		if w := DisplayWidth(line); w > 40 {
 			t.Errorf("line exceeds width 40 (%d): %q", w, line)
 		}
 	}
@@ -722,5 +722,42 @@ func TestGraphRenderer_ASOverview_CGNATLabeledPrivate(t *testing.T) {
 	}
 	if !foundOverview {
 		t.Fatalf("AS overview line not found in output:\n%s", out)
+	}
+}
+
+func TestGraphRenderer_ColorUsesNativeANSI16_AndCJKWidth(t *testing.T) {
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	a := testTrace("東京", "t", "8.8.8.8", true, []string{"10.1.0.1"}, []string{"8.8.8.8"})
+	a.Hops[0].Enrichment = hop.Enrichment{
+		ASN:      2497,
+		ASOrg:    "東京ネットワーク株式会社",
+		Hostname: "東京ルータ非常に長いホスト名.example.jp",
+	}
+	b := testTrace("大阪", "t", "8.8.8.8", true, []string{"10.2.0.1"}, []string{"8.8.8.8"})
+
+	var buf bytes.Buffer
+	r := NewGraphRenderer(&buf, false)
+	r.termWidth = 44
+	if err := r.Render([]*hop.TraceResult{a, b}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := buf.String()
+
+	// Native ANSI 16 codes (36 cyan, 33 yellow), zero 256-color (38;5;) escapes.
+	if !strings.Contains(out, "\x1b[36m") || !strings.Contains(out, "\x1b[33m") {
+		t.Errorf("expected native ANSI 16 source colors (36, 33), got:\n%q", out)
+	}
+	if strings.Contains(out, "\x1b[38;5;") {
+		t.Errorf("graph renderer emitted legacy 256-color ANSI:\n%q", out)
+	}
+	for i, line := range strings.Split(out, "\n") {
+		if w := DisplayWidth(line); w > 44 {
+			t.Errorf("line %d DisplayWidth = %d > 44: %q", i, w, StripANSI(line))
+		}
 	}
 }

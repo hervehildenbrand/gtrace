@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
 
@@ -212,8 +211,8 @@ func TestRenderUnified_TwoSources(t *testing.T) {
 	output := buf.String()
 
 	// Should have unified header
-	if !strings.Contains(output, "Comparing traces to 8.8.8.8") {
-		t.Error("output should contain unified header with target IP")
+	if !strings.Contains(output, "gtrace compare") || !strings.Contains(output, "8.8.8.8") {
+		t.Errorf("output should contain unified gtrace compare header with target IP, got:\n%s", output)
 	}
 
 	// Should use │ column separators
@@ -221,9 +220,9 @@ func TestRenderUnified_TwoSources(t *testing.T) {
 		t.Error("output should use │ (U+2502) as column separators")
 	}
 
-	// Should show "Hop" column header
-	if !strings.Contains(output, "Hop") {
-		t.Error("output should contain 'Hop' column header")
+	// Should show "#" column header
+	if !strings.Contains(output, "#") {
+		t.Error("output should contain '#' column header")
 	}
 
 	// Should show source names as column headers
@@ -377,10 +376,10 @@ func TestCompareRenderer_Stacked_WideCharsAligned(t *testing.T) {
 
 	wantWidth := -1
 	for i, line := range strings.Split(buf.String(), "\n") {
-		if line == "" || strings.HasPrefix(line, "Comparing traces to ") {
+		if line == "" || strings.HasPrefix(line, "gtrace compare") {
 			continue
 		}
-		w := lipgloss.Width(line)
+		w := DisplayWidth(line)
 		if wantWidth == -1 {
 			wantWidth = w
 			continue
@@ -753,4 +752,53 @@ func createTestTraceResult(targetIP string, reached bool, hops []testHop) *hop.T
 	}
 
 	return result
+}
+
+func TestCompareRenderer_ColorOnlyOnHeadersAndSemantics(t *testing.T) {
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	local := createTestTraceResult("8.8.8.8", true, []testHop{
+		{ttl: 1, ip: "192.168.1.1", rtt: 10 * time.Millisecond},
+		{ttl: 2, ip: "8.8.8.8", rtt: 180 * time.Millisecond},
+	})
+	local.Source = "Local"
+
+	paris := createTestTraceResult("8.8.8.8", true, []testHop{
+		{ttl: 1, ip: "10.0.0.1", rtt: 60 * time.Millisecond},
+		{ttl: 2, ip: "8.8.8.8", rtt: 15 * time.Millisecond},
+	})
+	paris.Source = "Paris, FR"
+
+	var buf bytes.Buffer
+	renderer := NewCompareRenderer(&buf, false)
+	if err := renderer.RenderAll([]*hop.TraceResult{local, paris}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := buf.String()
+
+	// Column headers use source colors (cyan=36 for col 0, yellow=33 for col 1) with bullet.
+	if !strings.Contains(out, "\x1b[36m● Local") {
+		t.Errorf("expected source-colored cyan header for Local:\n%q", out)
+	}
+	if !strings.Contains(out, "\x1b[33m● Paris, FR") {
+		t.Errorf("expected source-colored yellow header for Paris:\n%q", out)
+	}
+	// Shared hop at TTL 2 uses bold + "◉ " prefix and semantic RTT colors (red 180ms, green 15ms).
+	if !strings.Contains(out, "\x1b[1m◉ 8.8.8.8") {
+		t.Errorf("expected bold '◉ 8.8.8.8' for shared router:\n%q", out)
+	}
+	if !strings.Contains(out, "\x1b[31m180.0ms") {
+		t.Errorf("expected semantic red RTT for 180ms:\n%q", out)
+	}
+	if !strings.Contains(out, "\x1b[32m15.0ms") {
+		t.Errorf("expected semantic green RTT for 15ms:\n%q", out)
+	}
+	// Data rows must NOT wrap the host cell in flat source color (cyan 36 / yellow 33).
+	if strings.Contains(out, "\x1b[36m192.168.1.1") {
+		t.Errorf("data cell must not be flat source-colored:\n%q", out)
+	}
 }

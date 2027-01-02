@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/globalping"
 	"github.com/spf13/cobra"
 )
@@ -23,6 +24,7 @@ func NewDNSCmd() *cobra.Command {
 		ipv4      bool
 		ipv6      bool
 		jsonOut   bool
+		noColor   bool
 		apiKey    string
 	)
 
@@ -43,6 +45,9 @@ Examples:
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if noColor {
+				display.DisableColors()
+			}
 			target := args[0]
 
 			if from == "" {
@@ -160,6 +165,7 @@ Examples:
 	cmd.Flags().BoolVarP(&ipv4, "ipv4", "4", false, "Force IPv4 only")
 	cmd.Flags().BoolVarP(&ipv6, "ipv6", "6", false, "Force IPv6 only")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output in JSON format")
+	cmd.Flags().BoolVar(&noColor, "no-color", false, "Disable colors")
 	cmd.Flags().StringVar(&apiKey, "api-key", "", "GlobalPing API key for higher rate limits")
 
 	return cmd
@@ -167,48 +173,75 @@ Examples:
 
 func displayDNSResult(cmd *cobra.Command, pr *globalping.DNSProbeResult, traceMode bool) {
 	w := cmd.OutOrStdout()
+	noColor, _ := cmd.Flags().GetBool("no-color")
+	p := display.NewPalette(display.ShouldColor(w, noColor))
+	width := display.TermWidth(w)
+	if width > 80 {
+		width = 80
+	}
 
 	loc := formatPingProbeLocation(&pr.Probe)
-	fmt.Fprintf(w, "\n=== From %s ===\n", loc)
-
 	r := pr.Result
+
+	fmt.Fprintln(w)
 	if r.Status != "" && r.Status != string(globalping.StatusFinished) {
-		fmt.Fprintf(w, "Status: %s\n", r.Status)
+		fmt.Fprintln(w, display.RenderSubcmdHeader(p, "dns", loc, "", p.Red("✕ "+r.Status), width))
+		fmt.Fprintf(w, "  Status: %s\n", r.Status)
 		if r.RawOutput != "" {
-			fmt.Fprintf(w, "%s\n", strings.TrimSpace(r.RawOutput))
+			fmt.Fprintf(w, "  %s\n", strings.TrimSpace(r.RawOutput))
 		}
 		return
 	}
 
-	// For trace mode, show raw output
+	// For trace mode, preserve raw delegation output unchanged
 	if traceMode && r.RawOutput != "" {
+		fmt.Fprintln(w, display.RenderSubcmdHeader(p, "dns", loc, "trace", "", width))
 		fmt.Fprintln(w, r.RawOutput)
 		return
-	}
-
-	if r.Resolver != "" {
-		fmt.Fprintf(w, "Resolver: %s\n", r.Resolver)
 	}
 
 	statusName := r.StatusCodeName
 	if statusName == "" {
 		statusName = globalping.DNSStatusCodeName(r.StatusCode)
 	}
-	fmt.Fprintf(w, "Status: %s (%d)\n", statusName, r.StatusCode)
-
-	if r.Timings.Total > 0 {
-		fmt.Fprintf(w, "Query time: %.1f ms\n", r.Timings.Total)
+	statusPill := p.Green(statusName)
+	if r.StatusCode != 0 {
+		statusPill = p.Red(statusName)
 	}
+
+	fmt.Fprintln(w, display.RenderSubcmdHeader(p, "dns", loc, "", statusPill, width))
+
+	var fields []display.KVField
+	if r.Resolver != "" {
+		fields = append(fields, display.KVField{Label: "Resolver", Value: r.Resolver})
+	}
+	fields = append(fields, display.KVField{Label: "Status", Value: fmt.Sprintf("%s (%d)", statusName, r.StatusCode)})
+	if r.Timings.Total > 0 {
+		d := time.Duration(r.Timings.Total * float64(time.Millisecond))
+		fields = append(fields, display.KVField{
+			Label: "Query time",
+			Value: p.StyleRTT(d, fmt.Sprintf("%.1fms", r.Timings.Total)),
+		})
+	}
+	fmt.Fprint(w, display.RenderKVBlock(p, fields))
 
 	if len(r.Answers) > 0 {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "ANSWER SECTION:")
+		fmt.Fprintln(w, p.Dim(fmt.Sprintf("  %-30s %5s  %-4s %-5s %s", "Name", "TTL", "Cls", "Type", "Value")))
 		for _, a := range r.Answers {
-			fmt.Fprintf(w, "  %-30s %5d  %s  %-5s %s\n",
-				a.Name, a.TTL, a.Class, a.Type, a.Value)
+			name := a.Name
+			if w := display.DisplayWidth(name); w < 30 {
+				name += strings.Repeat(" ", 30-w)
+			}
+			fmt.Fprintf(w, "  %s %s  %s %s %s\n",
+				name,
+				p.Dim(fmt.Sprintf("%5d", a.TTL)),
+				p.Dim(fmt.Sprintf("%-4s", a.Class)),
+				p.Cyan(fmt.Sprintf("%-5s", a.Type)),
+				a.Value)
 		}
 	} else {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "(No answer records)")
+		fmt.Fprintln(w, p.Dim("  (No answer records)"))
 	}
 }

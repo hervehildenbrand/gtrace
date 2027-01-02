@@ -22,6 +22,7 @@ func NewProbesCmd() *cobra.Command {
 		network    string
 		tag        string
 		jsonOutput bool
+		noColor    bool
 		limit      int
 		apiKey     string
 	)
@@ -46,6 +47,9 @@ Examples:
   gtrace probes LINX               # Keyword search`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if noColor {
+				display.DisableColors()
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 
@@ -62,7 +66,6 @@ Examples:
 				Tag:     tag,
 			}
 
-			// If a positional keyword is given, use it as a broad search
 			keyword := ""
 			if len(args) > 0 {
 				keyword = args[0]
@@ -73,12 +76,10 @@ Examples:
 				return fmt.Errorf("failed to list probes: %w", err)
 			}
 
-			// Apply keyword filter across all text fields
 			if keyword != "" {
 				probes = filterByKeyword(probes, keyword)
 			}
 
-			// Apply limit
 			if limit > 0 && len(probes) > limit {
 				probes = probes[:limit]
 			}
@@ -92,29 +93,39 @@ Examples:
 				return nil
 			}
 
+			w := cmd.OutOrStdout()
+			p := display.NewPalette(display.ShouldColor(w, noColor))
 			if len(probes) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No probes found matching the criteria.")
+				fmt.Fprintln(w, p.Dim("No probes found matching the criteria."))
 				return nil
 			}
 
-			fmt.Fprintf(cmd.OutOrStdout(), "Found %d probes:\n\n", len(probes))
-			fmt.Fprintf(cmd.OutOrStdout(), "%-20s  %-4s  %8s  %-25s  %s\n",
-				"City", "CC", "ASN", "Network", "Tags")
-			fmt.Fprintln(cmd.OutOrStdout(), strings.Repeat("-", 85))
+			width := display.TermWidth(w)
+			if width > 100 {
+				width = 100
+			}
+			countLabel := fmt.Sprintf("%d probes", len(probes))
+			if len(probes) == 1 {
+				countLabel = "1 probe"
+			}
+			fmt.Fprintln(w, display.RenderSubcmdHeader(p, "probes", keyword, countLabel, "", width))
+			fmt.Fprintln(w, p.Dim(fmt.Sprintf("%-20s  %-4s  %8s  %-25s  %s",
+				"City", "CC", "ASN", "Network", "Tags")))
 
-			for _, p := range probes {
+			for _, probe := range probes {
 				tags := ""
-				if len(p.Tags) > 0 {
-					tags = strings.Join(p.Tags, ", ")
+				if len(probe.Tags) > 0 {
+					tags = strings.Join(probe.Tags, ", ")
 				}
-				cityStr := display.FitText(p.Location.City, 20)
-				networkStr := display.FitText(p.Location.Network, 25)
-				fmt.Fprintf(cmd.OutOrStdout(), "%s  %-4s  %8d  %s  %s\n",
+				cityStr := display.FitText(probe.Location.City, 20)
+				networkStr := display.FitText(probe.Location.Network, 25)
+				asnStr := p.Dim(fmt.Sprintf("%8d", probe.Location.ASN))
+				fmt.Fprintf(w, "%s  %-4s  %s  %s  %s\n",
 					cityStr,
-					p.Location.Country,
-					p.Location.ASN,
+					probe.Location.Country,
+					asnStr,
 					networkStr,
-					tags)
+					p.Dim(tags))
 			}
 
 			return nil
@@ -127,6 +138,7 @@ Examples:
 	cmd.Flags().StringVar(&network, "network", "", "Filter by network name (substring match)")
 	cmd.Flags().StringVar(&tag, "tag", "", "Filter by tag (case-insensitive substring match, e.g., datacenter-network, eyeball-network)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output in JSON format")
+	cmd.Flags().BoolVar(&noColor, "no-color", false, "Disable colors")
 	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum number of probes to display")
 	cmd.Flags().StringVar(&apiKey, "api-key", "", "GlobalPing API key (or set GLOBALPING_API_KEY)")
 

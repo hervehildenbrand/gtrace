@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hervehildenbrand/gtrace/internal/display"
 	"github.com/hervehildenbrand/gtrace/internal/enrich"
 	"github.com/hervehildenbrand/gtrace/internal/trace"
 	"github.com/spf13/cobra"
@@ -30,6 +31,7 @@ func NewInfoCmd() *cobra.Command {
 	var jsonOutput bool
 	var ipv4Only bool
 	var ipv6Only bool
+	var noColor bool
 
 	cmd := &cobra.Command{
 		Use:   "info <ip-or-hostname>",
@@ -41,6 +43,9 @@ and reverse DNS hostname. Uses Team Cymru DNS, ip-api.com, and RIPE REST
 as data sources.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if noColor {
+				display.DisableColors()
+			}
 			if ipv4Only && ipv6Only {
 				return fmt.Errorf("-4/--ipv4 and -6/--ipv6 are mutually exclusive")
 			}
@@ -103,7 +108,13 @@ as data sources.`,
 				}
 				fmt.Fprintln(cmd.OutOrStdout(), string(data))
 			} else {
-				fmt.Fprint(cmd.OutOrStdout(), formatInfoText(result))
+				w := cmd.OutOrStdout()
+				p := display.NewPalette(display.ShouldColor(w, noColor))
+				width := display.TermWidth(w)
+				if width > 64 {
+					width = 64
+				}
+				fmt.Fprint(w, formatInfoTextWithPalette(result, p, width))
 			}
 
 			return nil
@@ -113,57 +124,46 @@ as data sources.`,
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output in JSON format")
 	cmd.Flags().BoolVarP(&ipv4Only, "ipv4", "4", false, "Use IPv4 only")
 	cmd.Flags().BoolVarP(&ipv6Only, "ipv6", "6", false, "Use IPv6 only")
+	cmd.Flags().BoolVar(&noColor, "no-color", false, "Disable colors")
 
 	return cmd
 }
 
-// formatInfoText formats an InfoResult as aligned human-readable text.
+// formatInfoText formats an InfoResult as aligned plain human-readable text.
 func formatInfoText(r InfoResult) string {
-	type field struct {
-		label string
-		value string
-	}
+	return formatInfoTextWithPalette(r, display.NewPalette(false), 64)
+}
 
-	var fields []field
-
-	fields = append(fields, field{"IP Address", r.IP})
-
+func formatInfoTextWithPalette(r InfoResult, p display.Palette, width int) string {
+	var fields []display.KVField
+	fields = append(fields, display.KVField{Label: "IP Address", Value: r.IP})
 	if r.Hostname != "" {
-		fields = append(fields, field{"Hostname", r.Hostname})
+		fields = append(fields, display.KVField{Label: "Hostname", Value: r.Hostname})
 	}
 	if r.ASN > 0 {
-		fields = append(fields, field{"AS Number", fmt.Sprintf("AS%d", r.ASN)})
+		fields = append(fields, display.KVField{Label: "AS Number", Value: fmt.Sprintf("AS%d", r.ASN)})
 	}
 	if r.ASName != "" {
-		fields = append(fields, field{"AS Name", r.ASName})
+		fields = append(fields, display.KVField{Label: "AS Name", Value: r.ASName})
 	}
 	if r.Prefix != "" {
-		fields = append(fields, field{"Prefix", r.Prefix})
+		fields = append(fields, display.KVField{Label: "Prefix", Value: r.Prefix})
 	}
 	if r.Country != "" {
-		fields = append(fields, field{"Country", r.Country})
+		fields = append(fields, display.KVField{Label: "Country", Value: r.Country})
 	}
 	if r.Registry != "" {
-		fields = append(fields, field{"Registry", r.Registry})
+		fields = append(fields, display.KVField{Label: "Registry", Value: r.Registry})
 	}
 	if r.Allocated != "" {
-		fields = append(fields, field{"Allocated", r.Allocated})
-	}
-
-	// Find max label width for alignment
-	maxWidth := 0
-	for _, f := range fields {
-		if len(f.label) > maxWidth {
-			maxWidth = len(f.label)
-		}
+		fields = append(fields, display.KVField{Label: "Allocated", Value: r.Allocated})
 	}
 
 	var sb strings.Builder
 	sb.WriteString("\n")
-	for _, f := range fields {
-		fmt.Fprintf(&sb, "  %-*s : %s\n", maxWidth, f.label, f.value)
-	}
+	sb.WriteString(display.RenderSubcmdHeader(p, "info", r.IP, r.Hostname, "", width))
 	sb.WriteString("\n")
-
+	sb.WriteString(display.RenderKVBlock(p, fields))
+	sb.WriteString("\n")
 	return sb.String()
 }

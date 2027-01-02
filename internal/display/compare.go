@@ -7,9 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
-	"golang.org/x/term"
 )
 
 const (
@@ -17,35 +15,20 @@ const (
 	colWidthMax = 45
 )
 
-// Source colors for up to 6 sources (5 GlobalPing locations + local).
-var sourceColors = []lipgloss.Color{
-	lipgloss.Color("39"),  // Cyan
-	lipgloss.Color("208"), // Orange
-	lipgloss.Color("141"), // Purple
-	lipgloss.Color("82"),  // Green
-	lipgloss.Color("205"), // Pink
-	lipgloss.Color("220"), // Gold
-}
-
 // CompareRenderer renders trace results from multiple sources.
 type CompareRenderer struct {
 	writer    io.Writer
-	noColor   bool
+	palette   Palette
 	termWidth int
 }
 
-// NewCompareRenderer creates a new CompareRenderer.
+// NewCompareRenderer creates a new CompareRenderer using native ANSI 16 styling.
 func NewCompareRenderer(w io.Writer, noColor bool) *CompareRenderer {
-	width := 80
-	if fd, ok := w.(*os.File); ok {
-		if w, _, err := term.GetSize(int(fd.Fd())); err == nil && w > 0 {
-			width = w
-		}
-	}
+	enabled := !noColor && ColorsEnabled() && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 	return &CompareRenderer{
 		writer:    w,
-		noColor:   noColor,
-		termWidth: width,
+		palette:   NewPalette(enabled),
+		termWidth: TermWidth(w),
 	}
 }
 
@@ -68,13 +51,19 @@ func (r *CompareRenderer) RenderAll(sources []*hop.TraceResult) error {
 		return fmt.Errorf("no trace results to compare")
 	}
 
-	// Determine target from first source
-	target := sources[0].TargetIP
+	p := r.palette
+	target := sources[0].Target
+	targetIP := sources[0].TargetIP
 	if target == "" {
-		target = sources[0].Target
+		target = targetIP
+	}
+	targetStyled := p.Cyan(target)
+	if targetIP != "" && target != targetIP {
+		targetStyled = target + " " + p.Cyan("("+targetIP+")")
 	}
 
-	fmt.Fprintf(r.writer, "Comparing traces to %s\n\n", target)
+	meta := fmt.Sprintf("%s · ◉ marks shared router", pluralize(len(sources), "source", "sources"))
+	fmt.Fprintf(r.writer, "%s  %s  %s\n\n", p.Bold("gtrace compare"), targetStyled, p.Dim(meta))
 
 	if len(sources) <= 3 {
 		return r.renderUnified(sources)
@@ -84,8 +73,8 @@ func (r *CompareRenderer) RenderAll(sources []*hop.TraceResult) error {
 
 // calcColumnWidth computes the width for each data column in unified layout.
 func calcColumnWidth(termWidth, numCols int) int {
-	// "Hop │ " prefix = 6 chars, " │ " separator between columns = 3 chars
-	available := termWidth - 6 - 3*(numCols-1)
+	// " # │ " prefix = 5 chars, " │ " separator between columns = 3 chars
+	available := termWidth - 5 - 3*(numCols-1)
 	w := available / numCols
 	if w < colWidthMin {
 		w = colWidthMin
@@ -98,11 +87,11 @@ func calcColumnWidth(termWidth, numCols int) int {
 
 // renderUnified renders a multi-column table for up to 3 sources.
 func (r *CompareRenderer) renderUnified(sources []*hop.TraceResult) error {
+	p := r.palette
 	numCols := len(sources)
 	colWidth := calcColumnWidth(r.termWidth, numCols)
 	common := computeCommonHops(sources)
 
-	// Find max TTL across all sources
 	maxTTL := 0
 	for _, src := range sources {
 		for _, h := range src.Hops {
@@ -112,29 +101,30 @@ func (r *CompareRenderer) renderUnified(sources []*hop.TraceResult) error {
 		}
 	}
 
-	// Header row: Hop │ Source1 │ Source2 │ ...
+	sep := p.Dim(" │ ")
+
+	// Header row: source color applies ONLY to the ● <source> headers.
 	headerParts := make([]string, numCols)
 	for i, src := range sources {
 		name := src.Source
 		if name == "" {
 			name = fmt.Sprintf("Source %d", i+1)
 		}
-		name = FitText(name, colWidth)
-		headerParts[i] = r.colorize(name, i)
+		headerParts[i] = p.Source(i, FitText("● "+name, colWidth))
 	}
-	fmt.Fprintf(r.writer, "Hop │ %s\n", strings.Join(headerParts, " │ "))
+	fmt.Fprintf(r.writer, "%s%s%s\n", p.Dim(" #"), sep, strings.Join(headerParts, sep))
 
 	// Separator row
 	sepParts := make([]string, numCols)
 	for i := range sepParts {
 		sepParts[i] = strings.Repeat("─", colWidth)
 	}
-	fmt.Fprintf(r.writer, "────┼─%s\n", strings.Join(sepParts, "─┼─"))
+	ruleRow := p.Dim("───┼─" + strings.Join(sepParts, "─┼─"))
+	fmt.Fprintln(r.writer, ruleRow)
 
 	// Data rows by TTL
 	for ttl := 1; ttl <= maxTTL; ttl++ {
 		cols := make([]string, numCols)
-		// Compute max RTT at this TTL for spark scaling
 		var maxRTT time.Duration
 		for _, src := range sources {
 			if h := src.GetHop(ttl); h != nil {
@@ -145,35 +135,33 @@ func (r *CompareRenderer) renderUnified(sources []*hop.TraceResult) error {
 		}
 
 		for i, src := range sources {
-			h := src.GetHop(ttl)
-			cell := r.formatHopCell(h, colWidth, maxRTT, common, ttl)
-			cols[i] = r.colorize(cell, i)
+			cols[i] = r.formatHopCell(src.GetHop(ttl), colWidth, maxRTT, common, ttl)
 		}
-		fmt.Fprintf(r.writer, "%3d │ %s\n", ttl, strings.Join(cols, " │ "))
+		fmt.Fprintf(r.writer, "%s%s%s\n", p.Dim(fmt.Sprintf("%2d", ttl)), sep, strings.Join(cols, sep))
 	}
 
 	// Summary separator
-	sumSepParts := make([]string, numCols)
-	for i := range sumSepParts {
-		sumSepParts[i] = strings.Repeat("─", colWidth)
-	}
-	fmt.Fprintf(r.writer, "────┼─%s\n", strings.Join(sumSepParts, "─┼─"))
+	fmt.Fprintln(r.writer, ruleRow)
 
-	// Summary row
+	// Summary row with green/red reachability semantics
 	sumParts := make([]string, numCols)
 	for i, src := range sources {
-		summary := FitText(r.formatSummary(src), colWidth)
-		sumParts[i] = summary
+		fitted := FitText(r.formatSummary(src), colWidth)
+		if src.ReachedTarget {
+			sumParts[i] = p.Green(fitted)
+		} else {
+			sumParts[i] = p.Red(fitted)
+		}
 	}
-	fmt.Fprintf(r.writer, "    │ %s\n", strings.Join(sumParts, " │ "))
+	fmt.Fprintf(r.writer, "  %s%s\n", sep, strings.Join(sumParts, sep))
 
 	return nil
 }
 
 // renderStacked renders each source in its own bordered box.
-// Builds box manually with Unicode box-drawing characters to avoid
-// ANSI escape code corruption from lipgloss border title insertion.
+// Box borders and title use source color; cell contents use semantic colors.
 func (r *CompareRenderer) renderStacked(sources []*hop.TraceResult) error {
+	p := r.palette
 	common := computeCommonHops(sources)
 	boxWidth := r.termWidth - 2 // account for left/right border chars
 	if boxWidth < 40 {
@@ -189,7 +177,6 @@ func (r *CompareRenderer) renderStacked(sources []*hop.TraceResult) error {
 			name = fmt.Sprintf("Source %d", i+1)
 		}
 
-		// Compute max RTT across all hops in this source
 		var maxRTT time.Duration
 		for _, h := range src.Hops {
 			if avg := h.AvgRTT(); avg > maxRTT {
@@ -198,36 +185,39 @@ func (r *CompareRenderer) renderStacked(sources []*hop.TraceResult) error {
 		}
 
 		contentWidth := boxWidth - 4 // padding inside box
+		vBar := p.Source(i, "│")
 
 		// Top border with title: ╭─ Name ─────────╮
 		title := fmt.Sprintf("─ %s ", name)
-		titleWidth := lipgloss.Width(title)
+		titleWidth := DisplayWidth(title)
 		fillLen := boxWidth - titleWidth
 		if fillLen < 1 {
 			fillLen = 1
 		}
 		topBorder := "╭" + title + strings.Repeat("─", fillLen) + "╮"
-		fmt.Fprintln(r.writer, r.colorize(topBorder, i))
+		fmt.Fprintln(r.writer, p.Source(i, topBorder))
 
 		// Content rows
 		for _, h := range src.Hops {
 			cell := r.formatHopCell(h, contentWidth, maxRTT, common, h.TTL)
-			line := fmt.Sprintf("│  %s  │", FitText(cell, contentWidth))
-			fmt.Fprintln(r.writer, r.colorize(line, i))
+			fmt.Fprintf(r.writer, "%s  %s  %s\n", vBar, padRightANSI(cell, contentWidth), vBar)
 		}
 
 		// Blank line before summary
-		blankLine := fmt.Sprintf("│  %s  │", strings.Repeat(" ", contentWidth))
-		fmt.Fprintln(r.writer, r.colorize(blankLine, i))
+		fmt.Fprintf(r.writer, "%s  %s  %s\n", vBar, strings.Repeat(" ", contentWidth), vBar)
 
 		// Summary line
-		summary := r.formatSummary(src)
-		summaryLine := fmt.Sprintf("│  %s  │", FitText(summary, contentWidth))
-		fmt.Fprintln(r.writer, r.colorize(summaryLine, i))
+		summaryFitted := FitText(r.formatSummary(src), contentWidth)
+		if src.ReachedTarget {
+			summaryFitted = p.Green(summaryFitted)
+		} else {
+			summaryFitted = p.Red(summaryFitted)
+		}
+		fmt.Fprintf(r.writer, "%s  %s  %s\n", vBar, summaryFitted, vBar)
 
 		// Bottom border: ╰──────────────────╯
 		bottomBorder := "╰" + strings.Repeat("─", boxWidth) + "╯"
-		fmt.Fprintln(r.writer, r.colorize(bottomBorder, i))
+		fmt.Fprintln(r.writer, p.Source(i, bottomBorder))
 
 		if i < len(sources)-1 {
 			fmt.Fprintln(r.writer)
@@ -237,114 +227,90 @@ func (r *CompareRenderer) renderStacked(sources []*hop.TraceResult) error {
 	return nil
 }
 
-// formatHopCell formats a single hop within a column of given width.
+// formatHopCell formats a single hop within a column of exact visible width colWidth.
 func (r *CompareRenderer) formatHopCell(h *hop.Hop, colWidth int, maxRTT time.Duration, common map[int]map[string]int, ttl int) string {
+	p := r.palette
 	if h == nil {
-		return fmt.Sprintf("%-*s", colWidth, "")
+		return strings.Repeat(" ", colWidth)
 	}
 
-	// Check if all probes timed out
-	allTimeout := true
-	for _, p := range h.Probes {
-		if !p.Timeout {
-			allTimeout = false
+	allTO := true
+	for _, pr := range h.Probes {
+		if !pr.Timeout {
+			allTO = false
 			break
 		}
 	}
-
-	if allTimeout {
-		return fmt.Sprintf("%-*s", colWidth, "* * *")
+	if allTO {
+		return p.Dim(FitText("* * *", colWidth))
 	}
 
 	ip := h.PrimaryIP()
 	if ip == nil {
-		return fmt.Sprintf("%-*s", colWidth, "* * *")
+		return p.Dim(FitText("* * *", colWidth))
 	}
 
-	// Use hostname if available, otherwise IP
 	host := ip.String()
 	if h.Enrichment.Hostname != "" {
 		host = h.Enrichment.Hostname
 	}
 
-	// ASN tag
-	asnTag := ""
-	if h.Enrichment.ASN > 0 {
-		asnTag = fmt.Sprintf("AS%d", h.Enrichment.ASN)
-	} else if h.Enrichment.ASOrg != "" {
-		asnTag = h.Enrichment.ASOrg
-		if lipgloss.Width(asnTag) > 10 {
-			asnTag = FitText(asnTag, 10)
-		}
-	}
-
-	// RTT
-	rtt := h.AvgRTT()
-	rttStr := formatRTT(rtt)
-
-	// Spark char
-	spark := string(rttSparkChar(rtt, maxRTT))
-
-	// Is this a common hop?
 	isCommon := false
 	if ipCounts, ok := common[ttl]; ok {
 		if count, ok := ipCounts[ip.String()]; ok && count >= 2 {
 			isCommon = true
 		}
 	}
-	_ = isCommon // Used for styling in color mode (bold), not visible in noColor
-
-	// Build the cell content, fitting within colWidth
-	// Layout: host ASN rttStr spark
-	// Reserve space for RTT + spark: rttStr + " " + spark = ~10 chars
-	rttPart := rttStr + " " + spark
-	rttPartLen := len(rttStr) + 1 + 1 // spark is 1 rune (3 bytes but 1 display width)
-
-	hostAsnWidth := colWidth - rttPartLen - 1 // -1 for space before rtt
-	if hostAsnWidth < 10 {
-		hostAsnWidth = 10
+	if isCommon {
+		host = "◉ " + host
 	}
 
-	var hostAsn string
-	if asnTag != "" {
-		// host + " " + asn
-		asnLen := lipgloss.Width(asnTag)
-		hostMaxLen := hostAsnWidth - asnLen - 1
-		if hostMaxLen < 5 {
-			hostMaxLen = 5
+	asnTag := ""
+	if h.Enrichment.ASN > 0 {
+		asnTag = fmt.Sprintf("AS%d", h.Enrichment.ASN)
+	} else if h.Enrichment.ASOrg != "" {
+		asnTag = h.Enrichment.ASOrg
+		if DisplayWidth(asnTag) > 10 {
+			asnTag = strings.TrimRight(FitText(asnTag, 10), " ")
 		}
-		hostAsn = FitText(host, hostMaxLen) + " " + asnTag
+	}
+
+	rtt := h.AvgRTT()
+	rttPlain := formatRTT(rtt) + " " + string(rttSparkChar(rtt, maxRTT))
+	rttStyled := p.StyleRTT(rtt, rttPlain)
+	rttW := DisplayWidth(rttPlain)
+
+	hostAsnW := colWidth - rttW - 1
+	if hostAsnW < 4 {
+		hostAsnW = 4
+	}
+
+	var hostAsnStyled string
+	if asnTag != "" {
+		asnW := DisplayWidth(asnTag)
+		hostMax := hostAsnW - asnW - 1
+		if hostMax >= 5 {
+			hFitted := FitText(host, hostMax)
+			if isCommon {
+				hFitted = p.Bold(hFitted)
+			}
+			hostAsnStyled = hFitted + " " + p.Dim(asnTag)
+		} else {
+			hFitted := FitText(host, hostAsnW)
+			if isCommon {
+				hFitted = p.Bold(hFitted)
+			}
+			hostAsnStyled = hFitted
+		}
 	} else {
-		hostAsn = FitText(host, hostAsnWidth)
+		hFitted := FitText(host, hostAsnW)
+		if isCommon {
+			hFitted = p.Bold(hFitted)
+		}
+		hostAsnStyled = hFitted
 	}
 
-	cell := fmt.Sprintf("%s %s", hostAsn, rttPart)
-	// Pad to colWidth using terminal display width.
-	displayLen := lipgloss.Width(cell)
-	if displayLen < colWidth {
-		cell = cell + strings.Repeat(" ", colWidth-displayLen)
-	}
-
-	return cell
-}
-
-// runeDisplayWidth returns the display width of a string,
-// counting each rune as 1 column (sufficient for ASCII + sparkline chars).
-func runeDisplayWidth(s string) int {
-	n := 0
-	for range s {
-		n++
-	}
-	return n
-}
-
-// colorize applies source-specific color to text if colors are enabled.
-func (r *CompareRenderer) colorize(text string, sourceIdx int) string {
-	if r.noColor {
-		return text
-	}
-	color := sourceColors[sourceIdx%len(sourceColors)]
-	return lipgloss.NewStyle().Foreground(color).Render(text)
+	return padRightANSI(hostAsnStyled+" "+rttStyled, colWidth)
 }
 
 // computeCommonHops returns TTL -> IP -> count map across all sources.
@@ -393,15 +359,11 @@ func formatRTT(d time.Duration) string {
 
 // formatSummary creates a summary string for a trace result.
 func (r *CompareRenderer) formatSummary(tr *hop.TraceResult) string {
-	hopWord := "hops"
-	if tr.TotalHops() == 1 {
-		hopWord = "hop"
-	}
-
+	prefix := "✓"
 	status := "reached"
 	if !tr.ReachedTarget {
+		prefix = "✕"
 		status = "not reached"
 	}
-
-	return fmt.Sprintf("%d %s, %s", tr.TotalHops(), hopWord, status)
+	return fmt.Sprintf("%s %s, %s", prefix, pluralize(tr.TotalHops(), "hop", "hops"), status)
 }
