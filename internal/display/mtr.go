@@ -104,6 +104,7 @@ type MTRModel struct {
 	height          int
 	displayMode     DisplayMode // Toggle between hostname/IP/both display
 	showECMP        bool        // Toggle ECMP sub-row expansion
+	showHelp        bool        // Toggle inline keyboard/legend help overlay
 	isIPv6          bool        // Track if target is IPv6
 }
 
@@ -140,26 +141,45 @@ func (m *MTRModel) HandleEvent(ev Event) (quit bool) {
 		case "q", "ctrl+c":
 			m.mu.Lock()
 			m.running = false
+			m.showHelp = false
 			m.mu.Unlock()
 			return true
+		case "?", "h":
+			m.mu.Lock()
+			m.showHelp = !m.showHelp
+			m.mu.Unlock()
+		case "esc":
+			m.mu.Lock()
+			if m.showHelp {
+				m.showHelp = false
+			}
+			m.mu.Unlock()
 		case "p":
 			m.mu.Lock()
-			m.paused = !m.paused
-			if m.pausedAtomic != nil {
-				m.pausedAtomic.Store(m.paused)
+			if !m.showHelp {
+				m.paused = !m.paused
+				if m.pausedAtomic != nil {
+					m.pausedAtomic.Store(m.paused)
+				}
 			}
 			m.mu.Unlock()
 		case "r":
 			m.mu.Lock()
-			m.resetLocked()
+			if !m.showHelp {
+				m.resetLocked()
+			}
 			m.mu.Unlock()
 		case "n":
 			m.mu.Lock()
-			m.displayMode = (m.displayMode + 1) % 3
+			if !m.showHelp {
+				m.displayMode = (m.displayMode + 1) % 3
+			}
 			m.mu.Unlock()
 		case "e":
 			m.mu.Lock()
-			m.showECMP = !m.showECMP
+			if !m.showHelp {
+				m.showECMP = !m.showECMP
+			}
 			m.mu.Unlock()
 		}
 
@@ -190,6 +210,7 @@ func (m *MTRModel) HandleEvent(ev Event) (quit bool) {
 		m.mu.Lock()
 		wasRunning := m.running
 		m.running = false
+		m.showHelp = false
 		m.err = msg.Err
 		m.completed = wasRunning && msg.Err == nil
 		m.mu.Unlock()
@@ -430,6 +451,13 @@ func (m *MTRModel) View() string {
 	var lines []string
 	lines = append(lines, m.renderHeaderLocked(p, w, len(orderedStats)))
 	lines = append(lines, p.Rule(w))
+
+	if m.showHelp && m.running {
+		lines = append(lines, renderMTRHelpLines(p, w, false)...)
+		lines = append(lines, p.Rule(w))
+		lines = append(lines, renderHelpFooter(p, w))
+		return strings.Join(lines, "\n")
+	}
 
 	tier := m.layoutForWidth(w)
 	lines = append(lines, m.renderColumnHeader(p, tier))
@@ -886,6 +914,71 @@ func (m *MTRModel) renderFooterLocked(p Palette, w int) string {
 		p.Bold("r") + " " + p.Dim("reset"),
 		p.Bold("n") + " " + p.Dim(modeLbl),
 		p.Bold("e") + " " + p.Dim(ecmpLbl),
+		p.Bold("?") + " " + p.Dim("help"),
+		p.Bold("q") + " " + p.Dim("quit"),
+	}
+	return clipANSILine(" "+strings.Join(items, "  "), w)
+}
+
+func renderMTRHelpLines(p Palette, w int, splitMode bool) []string {
+	pauseDesc := "Pause / resume probing"
+	resetDesc := "Reset statistics"
+	if splitMode {
+		pauseDesc = "Pause / resume all targets"
+		resetDesc = "Reset statistics for all targets"
+	}
+
+	keyRows := []struct {
+		key  string
+		desc string
+	}{
+		{"p", pauseDesc},
+		{"r", resetDesc},
+		{"n", "Cycle host display (hostname / IP / both)"},
+		{"e", "Toggle ECMP sub-rows"},
+		{"? / h", "Toggle this help (Esc closes)"},
+		{"q", "Quit (Ctrl+C also quits)"},
+	}
+
+	lines := make([]string, 0, len(keyRows)+6)
+	lines = append(lines, clipANSILine(p.Bold("Keys"), w))
+	for _, kr := range keyRows {
+		pad := strings.Repeat(" ", 5-DisplayWidth(kr.key))
+		line := "  " + p.Cyan(kr.key) + pad + "  " + kr.desc
+		lines = append(lines, clipANSILine(line, w))
+	}
+
+	lines = append(lines, "")
+	lines = append(lines, clipANSILine(p.Bold("Legend"), w))
+
+	rttLine := "  " + p.Dim("RTT ") + "  " +
+		p.Green("<50ms") + "  " +
+		p.Yellow("50-150ms") + "  " +
+		p.Red(">=150ms")
+	lossLine := "  " + p.Dim("Loss") + "  " +
+		p.Dim("0%") + "  " +
+		p.Yellow("1-10% / RL?") + "  " +
+		p.RedBold(">10%") + "  " +
+		p.Red("100%")
+	tagNames := []string{"MPLS", "ECMP", "RL?", "FLAP", "NAT", "MTU!", "^TTL"}
+	styledTags := make([]string, len(tagNames))
+	for i, tag := range tagNames {
+		styledTags[i] = p.StyleTag(tag)
+	}
+	tagsLine := "  " + p.Dim("Tags") + "  " + strings.Join(styledTags, " ")
+
+	lines = append(lines,
+		clipANSILine(rttLine, w),
+		clipANSILine(lossLine, w),
+		clipANSILine(tagsLine, w),
+	)
+	return lines
+}
+
+func renderHelpFooter(p Palette, w int) string {
+	items := []string{
+		p.Bold("?") + " " + p.Dim("close help"),
+		p.Bold("esc") + " " + p.Dim("close"),
 		p.Bold("q") + " " + p.Dim("quit"),
 	}
 	return clipANSILine(" "+strings.Join(items, "  "), w)
