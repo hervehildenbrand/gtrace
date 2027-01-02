@@ -99,8 +99,8 @@ func TestSimpleRenderer_RenderHop_ShowsMPLS(t *testing.T) {
 
 	result := r.RenderHop(h)
 
-	if !strings.Contains(result, "MPLS") && !strings.Contains(result, "24015") {
-		t.Error("expected MPLS label info in output")
+	if !strings.Contains(result, "MPLS") || !strings.Contains(result, "24015") {
+		t.Errorf("expected MPLS label info in output, got %q", result)
 	}
 }
 
@@ -152,8 +152,8 @@ func TestSimpleRenderer_RenderTrace_ShowsHeader(t *testing.T) {
 	r.RenderTrace(&buf, tr)
 	result := buf.String()
 
-	if !strings.Contains(result, "traceroute to google.com") {
-		t.Errorf("expected traceroute header, got %q", result)
+	if !strings.Contains(result, "gtrace") || !strings.Contains(result, "google.com") {
+		t.Errorf("expected gtrace header, got %q", result)
 	}
 }
 
@@ -165,8 +165,8 @@ func TestSimpleRenderer_RenderHop_ShowsNAT(t *testing.T) {
 
 	result := r.RenderHop(h)
 
-	if !strings.Contains(result, "[NAT]") {
-		t.Errorf("expected [NAT] in output, got %q", result)
+	if !strings.Contains(result, "NAT") {
+		t.Errorf("expected NAT in output, got %q", result)
 	}
 }
 
@@ -178,8 +178,8 @@ func TestSimpleRenderer_RenderHop_ShowsMTU(t *testing.T) {
 
 	result := r.RenderHop(h)
 
-	if !strings.Contains(result, "[MTU:1400]") {
-		t.Errorf("expected [MTU:1400] in output, got %q", result)
+	if !strings.Contains(result, "MTU 1400") {
+		t.Errorf("expected MTU 1400 in output, got %q", result)
 	}
 }
 
@@ -193,8 +193,8 @@ func TestSimpleRenderer_RenderHop_ShowsMTU_AllTimeouts(t *testing.T) {
 
 	result := r.RenderHop(h)
 
-	if !strings.Contains(result, "[MTU:1500]") {
-		t.Errorf("expected [MTU:1500] on all-timeout hop, got %q", result)
+	if !strings.Contains(result, "MTU 1500") {
+		t.Errorf("expected MTU 1500 on all-timeout hop, got %q", result)
 	}
 }
 
@@ -279,7 +279,67 @@ func TestSimpleRenderer_RenderHop_ShowsMTUBlackhole(t *testing.T) {
 
 	result := r.RenderHop(h)
 
-	if !strings.Contains(result, "[MTU:1400 blackhole]") {
-		t.Errorf("expected [MTU:1400 blackhole] in output, got %q", result)
+	if !strings.Contains(result, "MTU 1400 blackhole") {
+		t.Errorf("expected MTU 1400 blackhole in output, got %q", result)
+	}
+}
+
+func TestSimpleRenderer_StyledHeaderHopSummary(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewStyledSimpleRenderer(&buf, false)
+	// Non-TTY buffer defaults to plain (zero ANSI).
+	if r.Palette.Enabled {
+		t.Fatal("expected NewStyledSimpleRenderer on non-TTY buffer to disable colors")
+	}
+
+	// Enable palette explicitly to test semantic colors.
+	r.SetPalette(NewPalette(true))
+	r.RenderHeader(&buf, "www.internet2.edu", "207.75.164.248", "icmp", 30, "MTU")
+
+	h := hop.NewHop(1)
+	h.AddProbe(net.ParseIP("203.0.113.9"), 10*time.Millisecond)
+	h.AddTimeout()
+	h.AddProbe(net.ParseIP("203.0.113.9"), 180*time.Millisecond)
+	h.MTU = 1400
+	h.MTUBlackhole = true
+	hopLine := r.RenderHop(h)
+
+	if !strings.Contains(hopLine, "\x1b[32m10.00ms\x1b[0m") {
+		t.Errorf("expected green RTT for 10ms, got %q", hopLine)
+	}
+	if !strings.Contains(hopLine, "\x1b[2m*\x1b[0m") {
+		t.Errorf("expected dim '*' for timeout probe, got %q", hopLine)
+	}
+	if !strings.Contains(hopLine, "\x1b[31m180.00ms\x1b[0m") {
+		t.Errorf("expected red RTT for 180ms, got %q", hopLine)
+	}
+	if !strings.Contains(hopLine, "\x1b[31mMTU 1400 blackhole\x1b[0m") {
+		t.Errorf("expected red 'MTU 1400 blackhole', got %q", hopLine)
+	}
+
+	trReached := hop.NewTraceResult("www.internet2.edu", "207.75.164.248")
+	trReached.AddHop(h)
+	trReached.ReachedTarget = true
+	trReached.PathMTU = 1400
+	var sumReached bytes.Buffer
+	r.RenderSummary(&sumReached, trReached)
+	if !strings.Contains(StripANSI(sumReached.String()), "✓ Reached www.internet2.edu in 1 hop") || !strings.Contains(StripANSI(sumReached.String()), "Path MTU: 1400") {
+		t.Errorf("unexpected reached summary: %q", StripANSI(sumReached.String()))
+	}
+
+	trMiss := hop.NewTraceResult("www.internet2.edu", "207.75.164.248")
+	trMiss.AddHop(h)
+	var sumMiss bytes.Buffer
+	r.RenderSummary(&sumMiss, trMiss)
+	if !strings.Contains(StripANSI(sumMiss.String()), "✕ Target not reached") {
+		t.Errorf("unexpected not-reached summary: %q", StripANSI(sumMiss.String()))
+	}
+
+	// Disabled palette emits zero ANSI across header, hop, and summary.
+	r.SetPalette(NewPalette(false))
+	var plain bytes.Buffer
+	r.RenderTrace(&plain, trReached)
+	if strings.Contains(plain.String(), "\x1b[") {
+		t.Errorf("disabled palette emitted ANSI: %q", plain.String())
 	}
 }

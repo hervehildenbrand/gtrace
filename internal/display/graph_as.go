@@ -88,7 +88,7 @@ func (r *GraphRenderer) renderASOverview(results []*hop.TraceResult) {
 		if names[i] == "" {
 			names[i] = "Local"
 		}
-		if w := runeDisplayWidth(names[i]); w > nameW {
+		if w := DisplayWidth(names[i]); w > nameW {
 			nameW = w
 		}
 	}
@@ -106,22 +106,23 @@ func (r *GraphRenderer) renderASOverview(results []*hop.TraceResult) {
 	build := func(withOrg bool) []string {
 		rows := make([]string, len(results))
 		for i, blocks := range blocksBySource {
+			paddedName := FitText(names[i], nameW)
 			if len(blocks) == 0 {
-				rows[i] = fmt.Sprintf("%-*s ○ (no data)", nameW, names[i])
+				rows[i] = fmt.Sprintf("%s ○ (no data)", paddedName)
 				continue
 			}
 			parts := make([]string, len(blocks))
 			for j, b := range blocks {
 				parts[j] = blockLabel(b, withOrg)
 			}
-			rows[i] = fmt.Sprintf("%-*s ○─▶ %s", nameW, names[i], strings.Join(parts, " ─▶ "))
+			rows[i] = fmt.Sprintf("%s ○─▶ %s", paddedName, strings.Join(parts, " ─▶ "))
 		}
 		return rows
 	}
 	maxWidth := func(rows []string) int {
 		m := 0
 		for _, row := range rows {
-			if w := runeDisplayWidth(row); w > m {
+			if w := DisplayWidth(row); w > m {
 				m = w
 			}
 		}
@@ -129,7 +130,7 @@ func (r *GraphRenderer) renderASOverview(results []*hop.TraceResult) {
 	}
 
 	// " ─" + brace glyph + "─▶ ◎ " + target must fit after the widest row
-	budget := r.termWidth - runeDisplayWidth(" ──┼─▶ ◎ "+target)
+	budget := r.termWidth - DisplayWidth(" ──┼─▶ ◎ "+target)
 	rows := build(true)
 	if maxWidth(rows) > budget {
 		rows = build(false)
@@ -157,7 +158,7 @@ func (r *GraphRenderer) renderASOverview(results []*hop.TraceResult) {
 	}
 
 	for i, row := range rows {
-		fill := " " + strings.Repeat("─", maxW-runeDisplayWidth(row)+1)
+		fill := " " + strings.Repeat("─", maxW-DisplayWidth(row)+1)
 		var suffix string
 		switch {
 		case !isReached[i]:

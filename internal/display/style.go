@@ -163,7 +163,7 @@ func (p Palette) StyleTag(tag string) string {
 	switch {
 	case strings.HasPrefix(tag, "MPLS"):
 		return p.Magenta(tag)
-	case tag == "NAT" || strings.HasPrefix(tag, "!") || strings.HasSuffix(tag, "!") || strings.Contains(tag, "blackhole"):
+	case tag == "NAT" || strings.HasPrefix(tag, "!") || strings.HasPrefix(tag, "[!") || strings.HasSuffix(tag, "!") || strings.Contains(tag, "blackhole"):
 		return p.Red(tag)
 	case strings.HasPrefix(tag, "ECMP") || tag == "RL?" || tag == "FLAP" || tag == "^TTL":
 		return p.Yellow(tag)
