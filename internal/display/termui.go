@@ -23,7 +23,7 @@ type Event any
 
 // KeyEvent represents a decoded single-key terminal press.
 type KeyEvent struct {
-	Key string // "q", "ctrl+c", "p", "r", "n", "e"
+	Key string // "q", "ctrl+c", "p", "r", "n", "e", "?", "h", "esc"
 }
 
 // ResizeEvent notifies a LiveView of new terminal dimensions.
@@ -201,8 +201,11 @@ func decodeKeyInput(b []byte) (KeyEvent, bool) {
 	if len(b) == 0 {
 		return KeyEvent{}, false
 	}
-	// Ignore ESC and multi-byte escape sequences (arrows, function keys, etc.).
+	// Bare ESC closes overlays; multi-byte escape sequences (arrows, function keys, etc.) are ignored.
 	if b[0] == 0x1b {
+		if len(b) == 1 {
+			return KeyEvent{Key: "esc"}, true
+		}
 		return KeyEvent{}, false
 	}
 	if b[0] == 0x03 {
