@@ -123,6 +123,8 @@ sudo gtrace -6 google.com --compare --from Paris
 
 ## Usage
 
+Running bare `gtrace` with no arguments (or `gtrace --help` / `gtrace <subcommand> --help`) prints grouped help using the unified terminal layout and exits `0` (ANSI colors are automatically disabled when piped, with `NO_COLOR`, or `TERM=dumb`).
+
 ### Basic Options
 
 | Flag | Description | Default |
@@ -134,9 +136,9 @@ sudo gtrace -6 google.com --compare --from Paris
 | `--max-hops` | Maximum TTL | 30 |
 | `--packets` | Probes per hop | 3 |
 | `--timeout` | Per-hop timeout | 500ms |
-| `--simple` | Simple output (no TUI) | false |
+| `--simple` | Single-shot trace output (non-interactive) | false |
 | `--no-color` | Disable ANSI colors across all standalone modes and subcommands (also auto-disabled when piped, with `NO_COLOR`, or `TERM=dumb`) | false |
-| `--graph` | Render path graph after trace (no TUI) | false |
+| `--graph` | Render path graph after a single-shot trace | false |
 | `-D, --decode` | Decode transport headers from ICMP error bodies | false |
 | `--dry-run` | Validate args without running trace | false |
 
@@ -177,6 +179,7 @@ Live MTR renders inline below your command without wiping scrollback and leaves 
 - `r` - Reset statistics and cycle counter (keeps cached hostnames)
 - `n` - Cycle `host:dns` / `host:ip` / `host:both` display modes
 - `e` - Expand/collapse ECMP sub-rows
+- `?` / `h` - Toggle inline help and color legend (`Esc` to close; probing continues in the background)
 - `q` - Quit
 
 MTR rows display terminal-native semantic colors (`<50ms` green, `50–150ms` yellow, `>=150ms` red) and compact diagnostic notes including `NAT`, `MPLS`, `RL?`, `ECMP×N`, and `MTU N` (`MTU N!` for a PMTUD black hole).

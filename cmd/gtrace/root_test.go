@@ -21,17 +21,56 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func TestRootCommand_RequiresTarget(t *testing.T) {
-	cmd := NewRootCmd("dev")
-	buf := new(bytes.Buffer)
-	cmd.SetOut(buf)
-	cmd.SetErr(buf)
+func TestRootCommand_BareShowsHelpAndExitsZero(t *testing.T) {
+	t.Setenv("GTRACE_NO_UPDATE_CHECK", "1")
+	cmd := SetupCmd("1.2.3")
+	var outBuf, errBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetErr(&errBuf)
 	cmd.SetArgs([]string{})
 
-	err := cmd.Execute()
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("bare gtrace returned unexpected error: %v", err)
+	}
+	if errBuf.Len() != 0 {
+		t.Errorf("bare gtrace wrote to stderr: %q", errBuf.String())
+	}
+	out := outBuf.String()
+	if strings.Contains(out, "\x1b[") {
+		t.Errorf("bare gtrace emitted ANSI escapes on buffer:\n%q", out)
+	}
+	for _, want := range []string{
+		"gtrace", "v1.2.3", "Usage", "Commands",
+		"Probing", "Live MTR & Display", "Examples",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("bare gtrace help missing %q:\n%s", want, out)
+		}
+	}
+}
 
-	if err == nil {
-		t.Error("expected error when no target provided")
+func TestRootCommand_FlagsWithoutTargetRequiresTarget(t *testing.T) {
+	cases := [][]string{
+		{"--simple"},
+		{"-4"},
+		{"--dry-run"},
+	}
+	for _, args := range cases {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			cmd := NewRootCmd("dev")
+			var outBuf, errBuf bytes.Buffer
+			cmd.SetOut(&outBuf)
+			cmd.SetErr(&errBuf)
+			cmd.SetArgs(args)
+
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected error for %v with no target", args)
+			}
+			if !strings.Contains(err.Error(), "requires a target argument") {
+				t.Errorf("error = %q, want substring %q", err.Error(), "requires a target argument")
+			}
+		})
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
@@ -1174,5 +1175,236 @@ func TestMTRModel_ResizeEvent_UpdatesTier(t *testing.T) {
 	m.HandleEvent(ResizeEvent{Width: 144, Height: 30})
 	if v := m.View(); !strings.Contains(v, "Network") || !strings.Contains(v, "Location") || !strings.Contains(v, "DE-CIX") {
 		t.Errorf("expected wide tier with IX location after ResizeEvent(144,30), got:\n%s", v)
+	}
+}
+
+func TestMTRModel_HelpOverlayToggleAndDismiss(t *testing.T) {
+	m := NewMTRModelWithOptions("cloudflare.com", "104.16.132.229", MTROptions{
+		Width:   108,
+		NoColor: true,
+	})
+	m.HandleEvent(ProbeResultMsg{
+		TTL:        1,
+		IP:         net.ParseIP("192.0.2.1"),
+		RTT:        5 * time.Millisecond,
+		Enrichment: hop.Enrichment{Hostname: "gw.example.net"},
+	})
+	m.HandleEvent(CycleCompleteMsg{Cycle: 1, Reached: false})
+
+	normal := m.View()
+	if !strings.Contains(normal, "? help") {
+		t.Errorf("normal running footer missing '? help':\n%s", normal)
+	}
+	if !strings.Contains(normal, "gw.example.net") {
+		t.Fatalf("expected seeded hop in normal view:\n%s", normal)
+	}
+
+	// Open with '?'.
+	if quit := m.HandleEvent(KeyEvent{Key: "?"}); quit {
+		t.Fatal("'?' should not quit")
+	}
+	helpView := m.View()
+	for _, want := range []string{
+		"gtrace", "cloudflare.com", "● live",
+		"Keys", "Legend",
+		"Pause / resume", "Reset statistics", "Cycle host display", "Toggle ECMP", "? / h", "Quit",
+		"<50ms", "50-150ms", ">=150ms",
+		"0%", "1-10%", ">10%",
+		"MPLS", "ECMP", "RL?", "FLAP", "NAT", "MTU!", "^TTL",
+		"? close help", "esc close", "q quit",
+	} {
+		if !strings.Contains(helpView, want) {
+			t.Errorf("help overlay missing %q:\n%s", want, helpView)
+		}
+	}
+	if strings.Contains(helpView, "gw.example.net") {
+		t.Errorf("help overlay should hide hop rows:\n%s", helpView)
+	}
+
+	// Toggle off with '?'.
+	if quit := m.HandleEvent(KeyEvent{Key: "?"}); quit {
+		t.Fatal("second '?' should not quit")
+	}
+	restored := m.View()
+	if !strings.Contains(restored, "gw.example.net") || strings.Contains(restored, "? close help") {
+		t.Errorf("second '?' should restore hop rows and close help:\n%s", restored)
+	}
+
+	// Open with 'h', dismiss with 'esc'.
+	if quit := m.HandleEvent(KeyEvent{Key: "h"}); quit {
+		t.Fatal("'h' should not quit")
+	}
+	if v := m.View(); !strings.Contains(v, "Keys") || !strings.Contains(v, "Legend") {
+		t.Errorf("'h' should open help overlay:\n%s", v)
+	}
+	if quit := m.HandleEvent(KeyEvent{Key: "esc"}); quit {
+		t.Fatal("'esc' should close help without quitting")
+	}
+	if v := m.View(); !strings.Contains(v, "gw.example.net") || strings.Contains(v, "? close help") {
+		t.Errorf("'esc' should restore hop rows:\n%s", v)
+	}
+
+	// 'esc' when help is already closed is a no-op.
+	if quit := m.HandleEvent(KeyEvent{Key: "esc"}); quit {
+		t.Fatal("'esc' when help is closed should not quit")
+	}
+	if !m.IsRunning() {
+		t.Error("model should still be running after 'esc' with help closed")
+	}
+}
+
+func TestMTRModel_HelpOverlayBlocksMutatingKeysAndKeepsProbing(t *testing.T) {
+	var pausedFlag atomic.Bool
+	m := NewMTRModelWithOptions("target.example", "192.0.2.10", MTROptions{
+		Width:   108,
+		NoColor: true,
+	})
+	m.pausedAtomic = &pausedFlag
+	m.HandleEvent(ProbeResultMsg{
+		TTL:        1,
+		IP:         net.ParseIP("192.0.2.1"),
+		RTT:        4 * time.Millisecond,
+		Enrichment: hop.Enrichment{Hostname: "hop1.example"},
+	})
+	m.HandleEvent(CycleCompleteMsg{Cycle: 1, Reached: false})
+
+	// Open help overlay.
+	m.HandleEvent(KeyEvent{Key: "?"})
+
+	// Mutating keys must be ignored while help is open.
+	for _, k := range []string{"r", "p", "n", "e"} {
+		if quit := m.HandleEvent(KeyEvent{Key: k}); quit {
+			t.Fatalf("key %q should not quit while help is open", k)
+		}
+	}
+	if len(m.GetOrderedStats()) != 1 {
+		t.Errorf("stats reset while help open: got %d hops, want 1", len(m.GetOrderedStats()))
+	}
+	if m.cycles != 1 {
+		t.Errorf("cycles changed while help open: got %d, want 1", m.cycles)
+	}
+	if m.IsPaused() || pausedFlag.Load() {
+		t.Error("paused toggled while help open")
+	}
+	if m.displayMode != DisplayModeHostname {
+		t.Errorf("displayMode changed while help open: got %v, want DisplayModeHostname", m.displayMode)
+	}
+	if m.showECMP {
+		t.Error("showECMP toggled while help open")
+	}
+
+	// Background probing continues while help is open.
+	m.HandleEvent(ProbeResultMsg{
+		TTL:        2,
+		IP:         net.ParseIP("192.0.2.10"),
+		RTT:        11 * time.Millisecond,
+		Enrichment: hop.Enrichment{Hostname: "target.example"},
+	})
+	m.HandleEvent(CycleCompleteMsg{Cycle: 2, Reached: true})
+
+	// Close help: new hop and cycle must appear.
+	m.HandleEvent(KeyEvent{Key: "esc"})
+	view := m.View()
+	if !strings.Contains(view, "hop1.example") || !strings.Contains(view, "target.example") {
+		t.Errorf("restored table missing hops accumulated while help was open:\n%s", view)
+	}
+	if !strings.Contains(view, "2 cycles") {
+		t.Errorf("restored header missing updated cycle count:\n%s", view)
+	}
+}
+
+func TestMTRModel_HelpOverlayAutoHidesOnQuitAndCompletion(t *testing.T) {
+	seed := func() *MTRModel {
+		m := NewMTRModelWithOptions("target.example", "192.0.2.10", MTROptions{
+			Width:   108,
+			NoColor: true,
+		})
+		m.HandleEvent(ProbeResultMsg{
+			TTL:        1,
+			IP:         net.ParseIP("192.0.2.10"),
+			RTT:        8 * time.Millisecond,
+			Enrichment: hop.Enrichment{Hostname: "hop1.example"},
+		})
+		m.HandleEvent(CycleCompleteMsg{Cycle: 1, Reached: true})
+		m.HandleEvent(KeyEvent{Key: "?"})
+		return m
+	}
+
+	t.Run("quit via q", func(t *testing.T) {
+		m := seed()
+		if quit := m.HandleEvent(KeyEvent{Key: "q"}); !quit {
+			t.Fatal("'q' should quit even when help is open")
+		}
+		final := m.View()
+		if !strings.Contains(final, "hop1.example") {
+			t.Errorf("final frame missing hop rows:\n%s", final)
+		}
+		if strings.Contains(final, "Keys") || strings.Contains(final, "Legend") || strings.Contains(final, "? close help") || strings.Contains(final, "? help") {
+			t.Errorf("final frame after quit should omit help overlay and footer:\n%s", final)
+		}
+	})
+
+	t.Run("quit via ctrl+c", func(t *testing.T) {
+		m := seed()
+		if quit := m.HandleEvent(KeyEvent{Key: "ctrl+c"}); !quit {
+			t.Fatal("'ctrl+c' should quit even when help is open")
+		}
+		final := m.View()
+		if !strings.Contains(final, "hop1.example") || strings.Contains(final, "Keys") || strings.Contains(final, "Legend") {
+			t.Errorf("final frame after ctrl+c should show hop rows without help:\n%s", final)
+		}
+	})
+
+	t.Run("completion via RunDoneMsg", func(t *testing.T) {
+		m := seed()
+		if quit := m.HandleEvent(RunDoneMsg{Err: nil}); !quit {
+			t.Fatal("RunDoneMsg should end live view")
+		}
+		final := m.View()
+		if !strings.Contains(final, "✓ done") || !strings.Contains(final, "hop1.example") {
+			t.Errorf("final frame after completion missing '✓ done' or hop rows:\n%s", final)
+		}
+		if strings.Contains(final, "Keys") || strings.Contains(final, "Legend") || strings.Contains(final, "? close help") || strings.Contains(final, "? help") {
+			t.Errorf("final frame after completion should omit help overlay and footer:\n%s", final)
+		}
+	})
+}
+
+func TestMTRModel_HelpOverlayWidthAndHeightBounds(t *testing.T) {
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
+
+	for _, width := range []int{40, 60, 80, 108} {
+		for _, noColor := range []bool{false, true} {
+			m := NewMTRModelWithOptions("cloudflare.com", "104.16.132.229", MTROptions{
+				Width:   width,
+				NoColor: noColor,
+			})
+			m.HandleEvent(KeyEvent{Key: "?"})
+			view := m.View()
+			if noColor && strings.Contains(view, "\x1b[") {
+				t.Errorf("width=%d noColor=true emitted ANSI:\n%q", width, view)
+			}
+			lines := strings.Split(view, "\n")
+			if len(lines) > 22 {
+				t.Errorf("width=%d noColor=%v line count = %d > 22:\n%s", width, noColor, len(lines), StripANSI(view))
+			}
+			for i, line := range lines {
+				if !utf8.ValidString(line) {
+					t.Errorf("width=%d noColor=%v line %d invalid UTF-8: %q", width, noColor, i, line)
+				}
+				if dw := DisplayWidth(line); dw > width {
+					t.Errorf("width=%d noColor=%v line %d DisplayWidth = %d > %d: %q", width, noColor, i, dw, width, StripANSI(line))
+				}
+			}
+			// Even at 40 columns, key descriptions wrap cleanly instead of clipping words.
+			plain := StripANSI(view)
+			for _, word := range []string{"hostname", "IP", "both)", "ECMP", "Ctrl+C"} {
+				if !strings.Contains(plain, word) {
+					t.Errorf("width=%d noColor=%v clipped key description word %q:\n%s", width, noColor, word, plain)
+				}
+			}
+		}
 	}
 }

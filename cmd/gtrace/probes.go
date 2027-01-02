@@ -33,18 +33,16 @@ func NewProbesCmd() *cobra.Command {
 		Long: `List available GlobalPing probes worldwide with optional filtering.
 
 Filter by country (ISO code), city, ASN, network name, or tag.
-Provide a positional keyword to search across all fields.
-
-Examples:
-  gtrace probes                    # List probes (default limit 50)
-  gtrace probes --country JP       # Filter by country
-  gtrace probes --asn 13335        # Filter by ASN (Cloudflare)
-  gtrace probes --city London      # Filter by city
-  gtrace probes --network OVH      # Filter by network name
-  gtrace probes --tag datacenter-network  # Filter by tag substring
-  gtrace probes --api-key KEY      # Higher API rate limits
-  gtrace probes --json             # JSON output
-  gtrace probes LINX               # Keyword search`,
+Provide a positional keyword to search across all fields.`,
+		Example: `  gtrace probes                            # List probes (default limit 50)
+  gtrace probes --country JP               # Filter by country
+  gtrace probes --asn 13335                # Filter by ASN (Cloudflare)
+  gtrace probes --city London              # Filter by city
+  gtrace probes --network OVH              # Filter by network name
+  gtrace probes --tag datacenter-network   # Filter by tag substring
+  gtrace probes --api-key KEY              # Higher API rate limits
+  gtrace probes --json                     # JSON output
+  gtrace probes LINX                       # Keyword search`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if noColor {

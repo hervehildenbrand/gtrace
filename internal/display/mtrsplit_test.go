@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hervehildenbrand/gtrace/pkg/hop"
 )
@@ -555,5 +556,176 @@ func TestSplitMTRModel_ResizeEvent_SwitchesStackedAndSideBySide(t *testing.T) {
 	model.HandleEvent(ResizeEvent{Width: 108, Height: 24})
 	if !strings.Contains(model.View(), " │ ") {
 		t.Errorf("expected side-by-side restored after ResizeEvent(108,24):\n%s", model.View())
+	}
+}
+
+func TestSplitMTRModel_HelpOverlayToggleDismissAndIsolation(t *testing.T) {
+	orig := ColorsEnabled()
+	t.Cleanup(func() { SetColorsEnabled(orig) })
+	SetColorsEnabled(true)
+
+	seedSplit := func(width int, noColor bool) (*SplitMTRModel, *atomic.Bool) {
+		var paused atomic.Bool
+		sm := NewSplitMTRModelWithOptions(
+			[]string{"alpha.example", "beta.example"},
+			[]string{"192.0.2.10", "198.51.100.10"},
+			MTROptions{Width: width, NoColor: noColor},
+		)
+		sm.pausedAtomic = &paused
+		sm.HandleEvent(MultiProbeResultMsg{
+			TargetIndex: 0,
+			Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.1"), RTT: 5 * time.Millisecond, Enrichment: hop.Enrichment{Hostname: "alpha-hop.example"}},
+		})
+		sm.HandleEvent(MultiCycleCompleteMsg{TargetIndex: 0, Cycle: 1, Reached: false})
+		sm.HandleEvent(MultiProbeResultMsg{
+			TargetIndex: 1,
+			Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("198.51.100.10"), RTT: 7 * time.Millisecond, Enrichment: hop.Enrichment{Hostname: "beta-hop.example"}},
+		})
+		sm.HandleEvent(MultiCycleCompleteMsg{TargetIndex: 1, Cycle: 1, Reached: true})
+		return sm, &paused
+	}
+
+	sm, pausedFlag := seedSplit(108, true)
+
+	// Running split footer includes "? help".
+	if normal := sm.View(); !strings.Contains(normal, "? help") {
+		t.Errorf("split footer missing '? help':\n%s", normal)
+	}
+
+	// Open with '?'.
+	if quit := sm.HandleEvent(KeyEvent{Key: "?"}); quit {
+		t.Fatal("'?' should not quit split view")
+	}
+	helpView := sm.View()
+	for _, want := range []string{
+		"gtrace", "alpha.example", "beta.example",
+		"Keys", "Legend",
+		"Pause / resume all targets", "Reset statistics for all targets",
+		"? close help", "esc close", "q quit",
+	} {
+		if !strings.Contains(helpView, want) {
+			t.Errorf("split help overlay missing %q:\n%s", want, helpView)
+		}
+	}
+	if strings.Contains(helpView, "alpha-hop.example") || strings.Contains(helpView, "beta-hop.example") {
+		t.Errorf("split help overlay should hide hop rows:\n%s", helpView)
+	}
+
+	// Mutating keys ignored while help is open.
+	for _, k := range []string{"p", "r", "n", "e"} {
+		if quit := sm.HandleEvent(KeyEvent{Key: k}); quit {
+			t.Fatalf("key %q should not quit while split help is open", k)
+		}
+	}
+	if pausedFlag.Load() || sm.models[0].IsPaused() || sm.models[1].IsPaused() {
+		t.Error("pause changed while split help was open")
+	}
+	if len(sm.models[0].GetOrderedStats()) != 1 || len(sm.models[1].GetOrderedStats()) != 1 {
+		t.Error("stats reset while split help was open")
+	}
+	if sm.models[0].displayMode != DisplayModeHostname || sm.models[0].showECMP {
+		t.Error("displayMode or showECMP mutated while split help was open")
+	}
+
+	// Background probing continues accumulating while split help is open.
+	sm.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe:       ProbeResultMsg{TTL: 2, IP: net.ParseIP("192.0.2.10"), RTT: 9 * time.Millisecond, Enrichment: hop.Enrichment{Hostname: "alpha-hop2.example"}},
+	})
+	sm.HandleEvent(MultiCycleCompleteMsg{TargetIndex: 0, Cycle: 2, Reached: true})
+
+	// Dismiss with 'h', reopen with '?', dismiss with 'esc'.
+	if quit := sm.HandleEvent(KeyEvent{Key: "h"}); quit {
+		t.Fatal("'h' should close split help without quitting")
+	}
+	if v := sm.View(); !strings.Contains(v, "alpha-hop.example") || !strings.Contains(v, "alpha-hop2.example") || !strings.Contains(v, "2c ·") || strings.Contains(v, "? close help") {
+		t.Errorf("'h' should restore split tables with updates accumulated while help was open:\n%s", v)
+	}
+	sm.HandleEvent(KeyEvent{Key: "?"})
+	if quit := sm.HandleEvent(KeyEvent{Key: "esc"}); quit {
+		t.Fatal("'esc' should close split help without quitting")
+	}
+	if v := sm.View(); !strings.Contains(v, "beta-hop.example") || strings.Contains(v, "? close help") {
+		t.Errorf("'esc' should restore split tables:\n%s", v)
+	}
+
+	// Auto-hide on 'q'.
+	smQuit, _ := seedSplit(108, true)
+	smQuit.HandleEvent(KeyEvent{Key: "?"})
+	if quit := smQuit.HandleEvent(KeyEvent{Key: "q"}); !quit {
+		t.Fatal("'q' should quit split view while help is open")
+	}
+	quitView := smQuit.View()
+	if !strings.Contains(quitView, "alpha-hop.example") || !strings.Contains(quitView, "beta-hop.example") {
+		t.Errorf("final split view after 'q' missing hop tables:\n%s", quitView)
+	}
+	if strings.Contains(quitView, "Keys") || strings.Contains(quitView, "Legend") || strings.Contains(quitView, "? close help") || strings.Contains(quitView, "? help") {
+		t.Errorf("final split view after 'q' should omit help overlay and footer:\n%s", quitView)
+	}
+
+	// Auto-hide on RunDoneMsg (all targets done).
+	smDone, _ := seedSplit(108, true)
+	smDone.HandleEvent(KeyEvent{Key: "?"})
+	if quit := smDone.HandleEvent(RunDoneMsg{TargetIndex: 0, Err: nil}); quit {
+		t.Fatal("should not quit until all split targets complete")
+	}
+	if quit := smDone.HandleEvent(RunDoneMsg{TargetIndex: 1, Err: nil}); !quit {
+		t.Fatal("should quit when all split targets complete")
+	}
+	doneView := smDone.View()
+	if !strings.Contains(doneView, "alpha-hop.example") || !strings.Contains(doneView, "beta-hop.example") {
+		t.Errorf("final split view after completion missing hop tables:\n%s", doneView)
+	}
+	if strings.Contains(doneView, "Keys") || strings.Contains(doneView, "Legend") || strings.Contains(doneView, "? close help") || strings.Contains(doneView, "? help") {
+		t.Errorf("final split view after completion should omit help overlay and footer:\n%s", doneView)
+	}
+
+	// Single-target SplitMTRModel delegates cleanly.
+	single := NewSplitMTRModelWithOptions([]string{"only.example"}, []string{"192.0.2.10"}, MTROptions{Width: 108, NoColor: true})
+	single.HandleEvent(MultiProbeResultMsg{
+		TargetIndex: 0,
+		Probe:       ProbeResultMsg{TTL: 1, IP: net.ParseIP("192.0.2.10"), RTT: 4 * time.Millisecond, Enrichment: hop.Enrichment{Hostname: "only-hop.example"}},
+	})
+	single.HandleEvent(KeyEvent{Key: "?"})
+	if v := single.View(); !strings.Contains(v, "Keys") || !strings.Contains(v, "Legend") {
+		t.Errorf("single-target SplitMTRModel '?' should show help:\n%s", v)
+	}
+	single.HandleEvent(KeyEvent{Key: "p"})
+	if single.models[0].IsPaused() {
+		t.Error("single-target SplitMTRModel 'p' should be ignored while help is open")
+	}
+	single.HandleEvent(KeyEvent{Key: "esc"})
+	if v := single.View(); !strings.Contains(v, "only-hop.example") || strings.Contains(v, "? close help") {
+		t.Errorf("single-target SplitMTRModel 'esc' should restore hop table:\n%s", v)
+	}
+
+	// Width bounds at 40, 60, 100 (color enabled and disabled).
+	for _, width := range []int{40, 60, 100} {
+		for _, noColor := range []bool{false, true} {
+			sw, _ := seedSplit(width, noColor)
+			sw.HandleEvent(KeyEvent{Key: "?"})
+			view := sw.View()
+			if noColor && strings.Contains(view, "\x1b[") {
+				t.Errorf("width=%d noColor=true emitted ANSI:\n%q", width, view)
+			}
+			lines := strings.Split(view, "\n")
+			if len(lines) > 22 {
+				t.Errorf("width=%d noColor=%v line count = %d > 22:\n%s", width, noColor, len(lines), StripANSI(view))
+			}
+			for i, line := range lines {
+				if !utf8.ValidString(line) {
+					t.Errorf("width=%d noColor=%v line %d invalid UTF-8: %q", width, noColor, i, line)
+				}
+				if dw := DisplayWidth(line); dw > width {
+					t.Errorf("width=%d noColor=%v line %d DisplayWidth = %d > %d: %q", width, noColor, i, dw, width, StripANSI(line))
+				}
+			}
+			plain := StripANSI(view)
+			for _, word := range []string{"targets", "both)", "Ctrl+C"} {
+				if !strings.Contains(plain, word) {
+					t.Errorf("width=%d noColor=%v clipped split key description word %q:\n%s", width, noColor, word, plain)
+				}
+			}
+		}
 	}
 }

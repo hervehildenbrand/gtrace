@@ -33,10 +33,8 @@ func NewDNSCmd() *cobra.Command {
 		Short: "Distributed DNS lookup via GlobalPing probes",
 		Long: `Query DNS records from remote GlobalPing probe locations worldwide.
 Supports all common DNS record types and custom resolvers.
-Use --trace to see the full delegation path from root servers.
-
-Examples:
-  gtrace dns example.com --from Paris
+Use --trace to see the full delegation path from root servers.`,
+		Example: `  gtrace dns example.com --from Paris
   gtrace dns example.com --from "Tokyo; London" --type MX
   gtrace dns gmail.com --from "country:US" --type MX
   gtrace dns example.com --from Paris --resolver 8.8.8.8

@@ -32,10 +32,8 @@ func NewPingCmd() *cobra.Command {
 		Long: `Run a distributed ping from remote GlobalPing probe locations worldwide.
 Supports ICMP (default) and TCP ping.
 
-Does not require root privileges. Works without an API key (rate-limited).
-
-Examples:
-  gtrace ping 8.8.8.8 --from Paris
+Does not require root privileges. Works without an API key (rate-limited).`,
+		Example: `  gtrace ping 8.8.8.8 --from Paris
   gtrace ping example.com --from "Tokyo; London" --packets 5
   gtrace ping example.com --from "city:Tokyo,asn:2497" --protocol tcp --port 443
   gtrace ping 1.1.1.1 --from "country:US@3" -4 --json`,

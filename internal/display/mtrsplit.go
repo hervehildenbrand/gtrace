@@ -36,6 +36,7 @@ type SplitMTRModel struct {
 	width        int
 	height       int
 	pausedAtomic *atomic.Bool
+	showHelp     bool
 	done         []bool
 	errs         []error
 	completed    bool
@@ -68,13 +69,40 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 	case KeyEvent:
 		switch msg.Key {
 		case "q", "ctrl+c":
+			m.mu.Lock()
+			m.showHelp = false
 			for _, model := range m.models {
 				model.mu.Lock()
 				model.running = false
+				model.showHelp = false
 				model.mu.Unlock()
 			}
+			m.mu.Unlock()
 			return true
+		case "?", "h":
+			m.mu.Lock()
+			m.showHelp = !m.showHelp
+			if len(m.models) == 1 {
+				m.models[0].mu.Lock()
+				m.models[0].showHelp = m.showHelp
+				m.models[0].mu.Unlock()
+			}
+			m.mu.Unlock()
+		case "esc":
+			m.mu.Lock()
+			if m.showHelp {
+				m.showHelp = false
+				if len(m.models) == 1 {
+					m.models[0].mu.Lock()
+					m.models[0].showHelp = false
+					m.models[0].mu.Unlock()
+				}
+			}
+			m.mu.Unlock()
 		case "p":
+			if m.isHelpOpen() {
+				return false
+			}
 			newPaused := false
 			if len(m.models) > 0 {
 				m.models[0].mu.RLock()
@@ -90,18 +118,27 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 				model.mu.Unlock()
 			}
 		case "r":
+			if m.isHelpOpen() {
+				return false
+			}
 			for _, model := range m.models {
 				model.mu.Lock()
 				model.resetLocked()
 				model.mu.Unlock()
 			}
 		case "n":
+			if m.isHelpOpen() {
+				return false
+			}
 			for _, model := range m.models {
 				model.mu.Lock()
 				model.displayMode = (model.displayMode + 1) % 3
 				model.mu.Unlock()
 			}
 		case "e":
+			if m.isHelpOpen() {
+				return false
+			}
 			for _, model := range m.models {
 				model.mu.Lock()
 				model.showECMP = !model.showECMP
@@ -151,6 +188,7 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 			m.models[msg.TargetIndex].mu.Lock()
 			wasRunning = m.models[msg.TargetIndex].running
 			m.models[msg.TargetIndex].running = false
+			m.models[msg.TargetIndex].showHelp = false
 			m.models[msg.TargetIndex].err = msg.Err
 			m.models[msg.TargetIndex].completed = wasRunning && msg.Err == nil
 			m.models[msg.TargetIndex].mu.Unlock()
@@ -168,6 +206,7 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 		}
 		if allDone {
 			m.completed = wasRunning && allOK
+			m.showHelp = false
 			m.mu.Unlock()
 			return true
 		}
@@ -178,6 +217,12 @@ func (m *SplitMTRModel) HandleEvent(ev Event) (quit bool) {
 	}
 
 	return false
+}
+
+func (m *SplitMTRModel) isHelpOpen() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.showHelp
 }
 
 // Completed reports whether all targets finished cleanly without user quit or error.
@@ -226,6 +271,7 @@ func (m *SplitMTRModel) View() string {
 
 	m.mu.RLock()
 	totalWidth := m.width
+	showHelp := m.showHelp
 	m.mu.RUnlock()
 	if totalWidth <= 0 {
 		totalWidth = defaultMTRWidth
@@ -235,6 +281,46 @@ func (m *SplitMTRModel) View() string {
 	}
 
 	p := m.palette()
+
+	anyRunning := false
+	for _, model := range m.models {
+		model.mu.RLock()
+		if model.running {
+			anyRunning = true
+		}
+		model.mu.RUnlock()
+		if anyRunning {
+			break
+		}
+	}
+
+	if showHelp && anyRunning {
+		names := make([]string, len(m.models))
+		for i, model := range m.models {
+			names[i] = model.target
+		}
+		targetsJoined := strings.Join(names, " · ")
+		leftPlain := "gtrace  " + targetsJoined
+		leftStyled := p.Bold("gtrace") + "  " + p.Cyan(targetsJoined)
+
+		paused := false
+		m.models[0].mu.RLock()
+		paused = m.models[0].paused
+		m.models[0].mu.RUnlock()
+		statusPlain, statusStyled := "● live", p.Green("● live")
+		if paused {
+			statusPlain, statusStyled = "⏸ paused", p.Yellow("⏸ paused")
+		}
+
+		var lines []string
+		lines = append(lines, RenderHeader(p, leftPlain, leftStyled, statusPlain, statusStyled, totalWidth))
+		lines = append(lines, p.Rule(totalWidth))
+		lines = append(lines, renderMTRHelpLines(p, totalWidth, true)...)
+		lines = append(lines, p.Rule(totalWidth))
+		lines = append(lines, renderHelpFooter(p, totalWidth))
+		return strings.Join(lines, "\n")
+	}
+
 	sepWidth := 3 * (len(m.models) - 1)
 	paneWidth := (totalWidth - sepWidth) / len(m.models)
 
@@ -281,17 +367,6 @@ func (m *SplitMTRModel) View() string {
 
 	outLines = append(outLines, p.Rule(ruleWidth))
 
-	anyRunning := false
-	for _, model := range m.models {
-		model.mu.RLock()
-		if model.running {
-			anyRunning = true
-		}
-		model.mu.RUnlock()
-		if anyRunning {
-			break
-		}
-	}
 	if anyRunning {
 		outLines = append(outLines, m.renderFooter(p, totalWidth))
 	}
@@ -470,6 +545,7 @@ func (m *SplitMTRModel) renderFooter(p Palette, totalWidth int) string {
 		p.Bold("r") + " " + p.Dim("reset all"),
 		p.Bold("n") + " " + p.Dim(modeLbl),
 		p.Bold("e") + " " + p.Dim(ecmpLbl),
+		p.Bold("?") + " " + p.Dim("help"),
 		p.Bold("q") + " " + p.Dim("quit"),
 	}
 	return clipANSILine(" "+strings.Join(items, "  "), totalWidth)

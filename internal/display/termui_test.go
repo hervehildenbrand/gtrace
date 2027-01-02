@@ -223,10 +223,14 @@ func TestDecodeKeyInput_SingleKeysAndEscapeSequences(t *testing.T) {
 		{"r", []byte{'r'}, "r", true},
 		{"n", []byte{'n'}, "n", true},
 		{"e", []byte{'e'}, "e", true},
+		{"question mark", []byte{'?'}, "?", true},
+		{"h", []byte{'h'}, "h", true},
+		{"uppercase H", []byte{'H'}, "h", true},
 		{"arrow up CSI", []byte("\x1b[A"), "", false},
 		{"arrow down CSI", []byte("\x1b[B"), "", false},
 		{"extended CSI", []byte("\x1b[1;5C"), "", false},
-		{"bare escape", []byte{0x1b}, "", false},
+		{"SS3 escape seq", []byte("\x1bOP"), "", false},
+		{"bare escape", []byte{0x1b}, "esc", true},
 		{"empty", nil, "", false},
 	}
 
